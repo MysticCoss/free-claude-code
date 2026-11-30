@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+from functools import cache
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,20 @@ import pytest
 CHECKER = Path(__file__).resolve().parents[2] / "scripts/check_version_policy.py"
 
 
+@cache
+def _git_works() -> bool:
+    executable = shutil.which("git")
+    if sys.platform == "darwin" and executable == "/usr/bin/git":
+        # Without developer tools this is a stub that asks to install them.
+        tools = subprocess.run(["xcode-select", "-p"], capture_output=True)
+        return tools.returncode == 0
+    return executable is not None
+
+
 def git(repo: Path, *args: str) -> str:
+    if not _git_works():
+        # The in-app update gate runs this suite on machines without Git.
+        pytest.skip("Git is not installed")
     return subprocess.run(
         ["git", "-C", str(repo), *args],
         check=True,
