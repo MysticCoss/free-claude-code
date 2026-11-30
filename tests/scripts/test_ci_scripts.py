@@ -271,6 +271,9 @@ def test_ci_sh_suppression_only_does_not_require_uv() -> None:
 
 
 def test_ci_sh_is_tracked_executable() -> None:
+    if not (_repo_root() / ".git").exists():
+        # The in-app update gate runs this suite from a source archive.
+        pytest.skip("file modes are only tracked in a Git checkout")
     result = subprocess.run(
         ["git", "ls-files", "--stage", "scripts/ci.sh"],
         cwd=_repo_root(),

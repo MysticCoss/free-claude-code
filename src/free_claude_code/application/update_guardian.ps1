@@ -59,6 +59,16 @@ function Update-ProgressFile {
     Write-Output ("[guardian] {0}: {1} {2}" -f $Stage, $Message, $Failure)
 }
 
+function ConvertTo-NativeArgument {
+    # Start-Process joins -ArgumentList with bare spaces, so a value holding one
+    # (the pytest -k expression, a profile path) must carry its own quotes.
+    param([string]$Value)
+    if ($Value -and $Value -notmatch '[\s"]') { return $Value }
+    # Backslashes are literal unless a quote follows; then each one is doubled.
+    $escaped = $Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
 function Start-Relaunch {
     try {
         $text = [System.Text.Encoding]::UTF8.GetString(
@@ -68,7 +78,9 @@ function Start-Relaunch {
         $exe = $argv[0]
         if (-not $exe) { return }
         $rest = @()
-        if ($argv.Count -gt 1) { $rest = @($argv[1..($argv.Count - 1)]) }
+        if ($argv.Count -gt 1) {
+            $rest = @($argv[1..($argv.Count - 1)] | ForEach-Object { ConvertTo-NativeArgument $_ })
+        }
         if ($rest.Count -gt 0) {
             Start-Process -FilePath $exe -ArgumentList $rest -WorkingDirectory $Cwd |
                 Out-Null
@@ -92,7 +104,7 @@ function Invoke-LoggedProcess {
     )
     $startParams = @{
         FilePath             = $FilePath
-        ArgumentList         = $ProcessArguments
+        ArgumentList         = @($ProcessArguments | ForEach-Object { ConvertTo-NativeArgument $_ })
         WorkingDirectory     = $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
         NoNewWindow          = $true
         PassThru             = $true

@@ -22,6 +22,7 @@ from free_claude_code.application.updater import (
     UpdateService,
 )
 from free_claude_code.config.settings import Settings
+from free_claude_code.core.json_types import load_json_value
 
 
 class SpawnRecorder:
@@ -699,3 +700,91 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
     output = result.stdout.decode("utf-8", errors="replace")
     assert "exclude=not a and not b" in output
     assert "cwd=" in output
+
+
+# Loads the guardian's functions without running an update.
+_GUARDIAN_HARNESS = r"""
+param([string]$Guardian, [string]$Case, [string]$Python, [string]$Record, [string]$Area)
+$ErrorActionPreference = "Stop"
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Guardian, [ref]$null, [ref]$null)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($function in $ast.FindAll($isFunction, $false)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$values = Get-Content -LiteralPath $Case -Raw -Encoding UTF8 | ConvertFrom-Json
+$logged = @($Record, (Join-Path $Area "logged.json")) + $values
+$exit = Invoke-LoggedProcess -FilePath $Python -ProcessArguments $logged `
+    -OutFile (Join-Path $Area "out.txt") -ErrFile (Join-Path $Area "err.txt") -TimeoutSeconds 60
+$Cwd = $Area
+$relaunch = @($Python, $Record, (Join-Path $Area "relaunched.json")) + $values
+$RelaunchB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($relaunch -join "`n"))
+Start-Relaunch
+exit $exit
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
+    """``Start-Process`` joins its argument list with bare spaces.
+
+    Unquoted, the gate's ``-k`` expression reached pytest as file names: it ran
+    nothing, exited 5, and no Windows update could pass the gate.
+    """
+
+    area = tmp_path / "José's 测试 100% dir"
+    area.mkdir()
+    values = [
+        "-k",
+        PYTEST_GATE_EXCLUDE,
+        "free-claude-code@C:/Users/Ana Núñez/.fcc/update/source",
+        "C:\\ends with a backslash\\",
+        'say "hi" \\" twice',
+        "plain",
+        "back\\slash",
+    ]
+    case = area / "case.json"
+    case.write_text(json.dumps(values), encoding="utf-8")
+    record = area / "record argv.py"
+    record.write_text(
+        "import json, os, sys\n"
+        "path = sys.argv[1]\n"
+        "with open(path + '.tmp', 'w', encoding='utf-8') as stream:\n"
+        "    json.dump(sys.argv[2:], stream)\n"
+        "os.replace(path + '.tmp', path)\n",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(_GUARDIAN_HARNESS, encoding="ascii")
+
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness),
+            "-Guardian",
+            str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
+            "-Case",
+            str(case),
+            "-Python",
+            # No console window flashes up for the relaunched process.
+            str(Path(sys.executable).with_name("pythonw.exe")),
+            "-Record",
+            str(record),
+            "-Area",
+            str(area),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    relaunched = area / "relaunched.json"
+    deadline = time.monotonic() + 30
+    while not relaunched.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for name in ("logged.json", "relaunched.json"):
+        received = load_json_value((area / name).read_text(encoding="utf-8"))
+        assert received == values, name
