@@ -20,6 +20,7 @@ from free_claude_code.core.diagnostics import (
     redacted_exception_traceback,
     safe_exception_message,
 )
+from free_claude_code.core.gemini import gemini_error_payload
 from free_claude_code.core.openai_responses import (
     openai_error_payload,
     openai_error_type_for_failure,
@@ -31,7 +32,7 @@ from free_claude_code.core.request_outcomes import (
 
 from .request_ids import get_request_body_snapshot, get_request_id
 
-WireApi = Literal["messages", "responses"]
+WireApi = Literal["messages", "responses", "gemini", "chat"]
 
 
 def require_non_empty_messages(messages: Sequence[object]) -> None:
@@ -47,7 +48,12 @@ def ordinary_application_error_response(
 ) -> JSONResponse:
     """Serialize a deterministic application error without terminal headers."""
     record_request_failure(error.kind.value)
-    if wire_api == "responses":
+    if wire_api == "gemini":
+        return JSONResponse(
+            status_code=error.status_code,
+            content=gemini_error_payload(error.status_code, error.message),
+        )
+    if wire_api in {"responses", "chat"}:
         return JSONResponse(
             status_code=error.status_code,
             content=openai_error_payload(
@@ -61,6 +67,7 @@ def ordinary_application_error_response(
             error_type=anthropic_error_type_for_failure(error.kind),
             message=error.message,
             request_id=request_id,
+            error_code=error.error_code,
         ),
     )
 
@@ -210,7 +217,11 @@ async def log_api_error_forensics(
                 detail.cause_chain_text,
                 detail.body_text,
             )
-    query = dict(request.query_params)
+    # Gemini clients may authenticate with a ``?key=`` credential.
+    query = {
+        key: "[REDACTED]" if key == "key" else value
+        for key, value in request.query_params.items()
+    }
     if query:
         logger.error(
             "{} query request_id={} query={}",

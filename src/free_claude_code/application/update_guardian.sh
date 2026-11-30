@@ -26,11 +26,12 @@ CWD="$9"
 TEST_TIMEOUT="${10:-3600}"
 WAIT_PID_TIMEOUT="${11:-120}"
 
-# Mirrors scripts/install.ps1 $FccCommands (retired entry points included).
+# Mirrors scripts/install.ps1 $FccCommands (retired entry points included),
+# except fcc-update: the command-line updater runs this guardian itself.
 FCC_COMMANDS=(
     fcc-desktop fcc-server fcc-claude fcc-codex fcc-pi fcc-opencode
-    fcc-cline fcc-hermes fcc-dsh fcc-grok fcc-muse fcc-aider fcc-init
-    free-claude-code
+    fcc-cline fcc-hermes fcc-dsh fcc-grok fcc-muse fcc-aider fcc-agy
+    fcc-doctor fcc-init free-claude-code
 )
 
 DONE_TS=""

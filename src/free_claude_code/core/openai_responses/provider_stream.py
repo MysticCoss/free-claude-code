@@ -1,10 +1,16 @@
 """Translate upstream OpenAI Responses events into Anthropic Messages SSE."""
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from free_claude_code.core.anthropic.streaming import AnthropicStreamLedger
 from free_claude_code.core.anthropic.usage import anthropic_input_usage_fields
+from free_claude_code.core.history_replay import (
+    ReplayOrigin,
+    ReplayRecord,
+    encode_replay,
+)
+from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.openai_tool_names import OpenAIToolNameCodec
 
 
@@ -44,11 +50,6 @@ class _ReasoningState:
     parts: dict[tuple[str, int], str] = field(default_factory=dict)
     stopped: bool = False
 
-    def text(self, field_name: str) -> str:
-        return "".join(
-            text for (name, _), text in sorted(self.parts.items()) if name == field_name
-        )
-
 
 class ResponsesProviderStream:
     """Stateful one-way adapter for one upstream response."""
@@ -59,6 +60,7 @@ class ResponsesProviderStream:
         message_id: str,
         model: str,
         input_tokens: int,
+        origin: ReplayOrigin,
         log_raw_events: bool = False,
         tool_names: OpenAIToolNameCodec | None = None,
         pad_empty: bool = True,
@@ -70,11 +72,13 @@ class ResponsesProviderStream:
             log_raw_events=log_raw_events,
         )
         self.completed = False
+        self._origin = origin
         self._pad_empty = pad_empty
         self.generated_output = False
         self._tool_names = tool_names or OpenAIToolNameCodec.from_names(())
         self._tools: dict[str, _ToolState] = {}
         self._reasoning: dict[str, _ReasoningState] = {}
+        self._refusals: dict[tuple[str, int], str] = {}
 
     def start(self) -> list[str]:
         """Return the Anthropic message_start event."""
@@ -97,6 +101,14 @@ class ResponsesProviderStream:
             )
         if event_type == "response.output_text.delta":
             return self._text_delta(data)
+        if event_type in {"response.refusal.delta", "response.refusal.done"}:
+            complete = event_type == "response.refusal.done"
+            return self._refusal_text(
+                _string(data.get("item_id")),
+                _integer(data.get("content_index")) or 0,
+                _string(data.get("refusal" if complete else "delta")),
+                complete=complete,
+            )
         if event_type == "response.function_call_arguments.delta":
             return self._tool_delta(data)
         if event_type == "response.output_item.done":
@@ -169,13 +181,11 @@ class ResponsesProviderStream:
                 for index, part in enumerate(parts)
                 if isinstance(part, dict) and isinstance(part.get("text"), str)
             ]
-            full_text = "".join(text for _, text in text_parts)
-            alternate = state.text("summary" if field_name == "content" else "content")
             for index, text in text_parts:
                 key = (field_name, index)
                 previous = state.parts.get(key, "")
                 state.parts[key] = text
-                if not text or full_text == alternate:
+                if not text:
                     continue
                 remaining = text.removeprefix(previous)
                 if remaining:
@@ -206,6 +216,32 @@ class ResponsesProviderStream:
         self.generated_output = True
         return events
 
+    def _refusal_text(
+        self, item_id: str, index: int, text: str, *, complete: bool
+    ) -> list[str]:
+        key = (item_id, index)
+        previous = self._refusals.get(key, "")
+        self._refusals[key] = text if complete else previous + text
+        return self._text_delta(
+            {"delta": text.removeprefix(previous) if complete else text}
+        )
+
+    def _message_refusal(self, item: dict[str, Any]) -> list[str]:
+        parts = item.get("content")
+        if item.get("type") != "message" or not isinstance(parts, list):
+            return []
+        return [
+            event
+            for index, part in enumerate(parts)
+            if isinstance(part, dict) and part.get("type") == "refusal"
+            for event in self._refusal_text(
+                _string(item.get("id")),
+                index,
+                _string(part.get("refusal")),
+                complete=True,
+            )
+        ]
+
     def _tool_delta(self, data: dict[str, Any]) -> list[str]:
         item_id = _string(data.get("item_id"))
         delta = data.get("delta")
@@ -233,6 +269,8 @@ class ResponsesProviderStream:
             return []
         item_type = item.get("type")
         item_id = _string(item.get("id"))
+        if item_type == "message":
+            return self._message_refusal(item)
         if item_type == "function_call":
             state = self._tools.get(item_id)
             if state is None:
@@ -259,6 +297,11 @@ class ResponsesProviderStream:
             encrypted = item.get("encrypted_content")
             events = self._item_readable(item, completed=True)
             state = self._reasoning[item_id]
+            carrier = (
+                encode_replay(ReplayRecord(self._origin, cast(JsonObject, item)))
+                if encrypted
+                else None
+            )
             if (
                 state.block_index is None
                 and isinstance(encrypted, str)
@@ -272,12 +315,10 @@ class ResponsesProviderStream:
             ):
                 events.extend(self._ensure_reasoning_started(state, completed=True))
             if state.block_index is not None:
-                if isinstance(encrypted, str) and encrypted:
+                if carrier:
                     events.append(
                         self.ledger.content_block_delta(
-                            state.block_index,
-                            "signature_delta",
-                            encrypted,
+                            state.block_index, "signature_delta", carrier
                         )
                     )
                 events.append(self.ledger.content_block_stop(state.block_index))
@@ -287,7 +328,7 @@ class ResponsesProviderStream:
                 index = self.ledger.blocks.allocate_index()
                 events.append(
                     self.ledger.content_block_start(
-                        index, "redacted_thinking", data=encrypted
+                        index, "redacted_thinking", data=carrier
                     )
                 )
                 events.append(self.ledger.content_block_stop(index))
@@ -315,6 +356,11 @@ class ResponsesProviderStream:
         response = data.get("response")
         response = response if isinstance(response, dict) else {}
         events = []
+        output = response.get("output")
+        if isinstance(output, list):
+            for item in output:
+                if isinstance(item, dict):
+                    events.extend(self._message_refusal(item))
         for state in self._reasoning.values():
             if state.block_index is not None and not state.stopped:
                 events.append(self.ledger.content_block_stop(state.block_index))
@@ -342,7 +388,18 @@ class ResponsesProviderStream:
             cache_read_tokens=cached_tokens,
             cache_creation_tokens=cache_write_tokens,
         )
-        stop_reason = "max_tokens" if incomplete else "end_turn"
+        incomplete_details = response.get("incomplete_details")
+        filtered = (
+            isinstance(incomplete_details, dict)
+            and incomplete_details.get("reason") == "content_filter"
+        )
+        stop_reason = (
+            "refusal"
+            if filtered or (self._refusals and not incomplete)
+            else "max_tokens"
+            if incomplete
+            else "end_turn"
+        )
         events.append(
             self.ledger.message_delta(
                 self.ledger.final_stop_reason(stop_reason),

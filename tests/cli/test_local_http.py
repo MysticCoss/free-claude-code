@@ -1,9 +1,10 @@
 """Local FCC transport must never escape through an outbound proxy."""
 
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import override
 
 import pytest
 
@@ -11,7 +12,7 @@ from free_claude_code.cli.launchers.common import ensure_proxy_available
 
 
 @contextmanager
-def _status_server(status_code: int) -> Iterator[tuple[str, list[str]]]:
+def _status_server(status_code: int) -> Generator[tuple[str, list[str]]]:
     hits: list[str] = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -20,6 +21,7 @@ def _status_server(status_code: int) -> Iterator[tuple[str, list[str]]]:
             self.send_response(status_code)
             self.end_headers()
 
+        @override
         def log_message(self, format: str, *args: object) -> None:
             del format, args
 

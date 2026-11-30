@@ -63,12 +63,12 @@ class IntegrationService:
         self,
         provider_manager: ProviderRuntimeManager,
         *,
-        config_lock: asyncio.Lock,
+        config_publication: AsyncReadWriteLock,
         is_draining: Callable[[], bool],
         has_pending_restart: Callable[[], bool],
     ) -> None:
         self.provider_manager = provider_manager
-        self._config_lock = config_lock
+        self._config_publication = config_publication
         self._is_draining = is_draining
         self._has_pending_restart = has_pending_restart
         self._claude_update = _IntegrationUpdate()
@@ -216,13 +216,11 @@ class IntegrationService:
 
         def status_reader() -> Callable[[str, str, bool], JsonObject]:
             catalog = read_model_catalog(self.provider_manager)
-            timeout = self.settings.provider_progress_timeout
             return lambda url, token, ready: dsh_desktop_integration.status(
                 dsh_desktop_integration.config_home(),
                 url,
                 token,
                 catalog,
-                provider_progress_timeout=timeout,
             )
 
         def disconnect(url: str, token: str, ready: bool) -> JsonObject:
@@ -261,9 +259,12 @@ class IntegrationService:
                 if not current["connected"]:
                     return {"changed": False}
             while True:
-                snapshot = await self.provider_manager.wait_for_catalog()
+                snapshot = self.provider_manager.catalog_snapshot()
                 revision = self.provider_manager.catalog_status()["catalog_revision"]
-                async with self._config_lock, self._dsh_update.access.write():
+                async with (
+                    self._dsh_update.access.write(),
+                    self._config_publication.read(),
+                ):
                     self._check_integration_available()
                     if action_revision != self._dsh_action_revision:
                         return await run_sync_owned(
@@ -278,19 +279,16 @@ class IntegrationService:
                         snapshot.current_settings() is not self.settings
                         or revision
                         != self.provider_manager.catalog_status()["catalog_revision"]
-                        or self.provider_manager.catalog_status()["catalog"] != "ready"
                     ):
                         continue
                     catalog = read_model_catalog(snapshot)
                     url = local_proxy_root_url(self.settings)
                     token = self.settings.proxy_auth_token
-                    timeout = self.settings.provider_progress_timeout
 
                     def operate(
                         catalog: ModelCatalog = catalog,
                         url: str = url,
                         token: str = token,
-                        timeout: float = timeout,
                     ) -> JsonObject:
                         home = dsh_desktop_integration.config_home()
                         if action == "refresh":
@@ -300,7 +298,6 @@ class IntegrationService:
                                     url,
                                     token,
                                     catalog,
-                                    provider_progress_timeout=timeout,
                                 )
                             }
                         return dsh_desktop_integration.configure(
@@ -308,7 +305,6 @@ class IntegrationService:
                             url,
                             token,
                             catalog,
-                            provider_progress_timeout=timeout,
                         )
 
                     result = await run_sync_owned(operate)
@@ -317,7 +313,7 @@ class IntegrationService:
                     return result
         except dsh_desktop_integration.DshConfigError as exc:
             raise InvalidRequestError(str(exc)) from None
-        except ValueError, UnicodeError:
+        except ValueError:
             raise InvalidRequestError(
                 "Could not read DSH Desktop configuration. Correct the invalid document and retry."
             ) from None
@@ -346,18 +342,20 @@ class IntegrationService:
                     return {"changed": False}
             while True:
                 snapshot = (
-                    await self.provider_manager.wait_for_catalog()
+                    self.provider_manager.catalog_snapshot()
                     if action in {"connect", "refresh"}
                     else None
                 )
                 revision = self.provider_manager.catalog_status()["catalog_revision"]
-                async with self._config_lock, self._vscode_update.access.write():
+                async with (
+                    self._vscode_update.access.write(),
+                    self._config_publication.read(),
+                ):
                     self._check_integration_available()
                     if snapshot is not None and (
                         snapshot.current_settings() is not self.settings
                         or revision
                         != self.provider_manager.catalog_status()["catalog_revision"]
-                        or self.provider_manager.catalog_status()["catalog"] != "ready"
                     ):
                         continue
                     catalog = (
@@ -391,7 +389,7 @@ class IntegrationService:
                     if action in {"connect", "disconnect"}:
                         self._vscode_update.complete()
                     return result
-        except ValueError, UnicodeError:
+        except ValueError:
             raise InvalidRequestError(
                 "Could not configure VS Code Chat. Check chatLanguageModels.json for invalid JSON or conflicting FCC groups."
             ) from None
@@ -424,7 +422,10 @@ class IntegrationService:
 
         try:
             if complete:
-                async with self._config_lock, self._claude_update.access.write():
+                async with (
+                    self._claude_update.access.write(),
+                    self._config_publication.read(),
+                ):
                     self._check_integration_available()
                     return await run_sync_owned(operate)
             async with self._claude_update.access.read():
@@ -432,7 +433,7 @@ class IntegrationService:
                 result = await run_sync_owned(operate)
                 self._check_integration_available()
                 return result
-        except ValueError, UnicodeError:
+        except ValueError:
             raise InvalidRequestError(
                 "Could not read Claude onboarding state. Check the JSON in .claude.json."
             ) from None
@@ -494,7 +495,7 @@ class IntegrationService:
             return await self._read_status(
                 update, operation, mask_when_unready=mask_when_unready
             )
-        async with self._config_lock, update.access.write():
+        async with update.access.write(), self._config_publication.read():
             self._check_integration_available()
             url = local_proxy_root_url(self.settings)
             token = self.settings.proxy_auth_token
@@ -570,7 +571,7 @@ class IntegrationService:
             return await self._run_integration(self._jetbrains_update, action, operate)
         except jetbrains_acp_integration.SetupError as exc:
             raise InvalidRequestError(str(exc)) from None
-        except ValueError, UnicodeError:
+        except ValueError:
             raise InvalidRequestError(
                 "Could not read JetBrains ACP configuration. Check the JSON in acp.json and the installed Claude Agent metadata."
             ) from None
@@ -629,7 +630,7 @@ class IntegrationService:
             raise InvalidRequestError(
                 "Claude Desktop has data in its previous Windows location. Launch Claude Desktop once so it can migrate that data, fully quit it, then retry Connect."
             ) from None
-        except ValueError, UnicodeError:
+        except ValueError:
             raise InvalidRequestError(
                 "Could not configure Claude Desktop. Check its configuration JSON and FCC disconnect record, and ensure FCC uses a localhost address and a nonempty managed token."
             ) from None
@@ -673,7 +674,7 @@ class IntegrationService:
             return await self._run_integration(
                 self._claude_update, action, operate, mask_when_unready=True
             )
-        except ValueError, UnicodeError:
+        except ValueError:
             files = (
                 "VS Code settings.json and .claude.json"
                 if action == "connect"
@@ -733,16 +734,22 @@ class IntegrationService:
                 if not existing["connected"]:
                     return {"changed": False}
             while True:
-                generation_id = (
+                catalog_version = (
                     await self.provider_manager.wait_for_catalog_file(wait)
                     if needs_catalog
                     else None
                 )
-                async with self._config_lock, self._codex_update.access.write():
+                async with (
+                    self._codex_update.access.write(),
+                    self._config_publication.read(),
+                ):
                     self._check_integration_available()
                     if needs_catalog and (
-                        generation_id != self.provider_manager.current_generation_id
-                        or self.provider_manager.catalog_status()["catalog"] != "ready"
+                        catalog_version
+                        != (
+                            self.provider_manager.current_generation_id,
+                            self.provider_manager.catalog_status()["catalog_revision"],
+                        )
                     ):
                         continue
                     url = local_proxy_root_url(self.settings)
@@ -766,7 +773,7 @@ class IntegrationService:
                     if action in {"connect", "disconnect"}:
                         self._codex_update.complete()
                     return result
-        except ValueError, UnicodeError:
+        except ValueError:
             raise InvalidRequestError(
                 "Could not read Codex settings. Check the TOML in config.toml."
             ) from None

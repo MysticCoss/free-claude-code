@@ -1,8 +1,9 @@
 """FastAPI dependencies for the explicit runtime service boundary."""
 
 import secrets
+from collections.abc import Sequence
 
-from fastapi import Depends, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from loguru import logger
 
 from free_claude_code.application.errors import UnknownProviderError
@@ -14,7 +15,18 @@ from .ports import ApiServices
 
 def get_services(request: Request) -> ApiServices:
     """Return the complete services supplied when the app was constructed."""
-    return request.app.state.services
+    app: object = request.scope.get("app")
+    if not isinstance(app, FastAPI):
+        raise RuntimeError("FCC dependencies require the FastAPI application.")
+    return app_services(app)
+
+
+def app_services(app: FastAPI) -> ApiServices:
+    """Read the services attached by the application factory."""
+    services: object = getattr(app.state, "services", None)
+    if not isinstance(services, ApiServices):
+        raise RuntimeError("FCC application services are unavailable.")
+    return services
 
 
 def get_settings(services: ApiServices = Depends(get_services)) -> Settings:
@@ -31,14 +43,10 @@ def is_claude_desktop_request(request: Request, settings: Settings) -> bool:
     """
     if not settings.enable_claude_desktop_3p:
         return False
-    server = request.scope.get("server")
-    if not isinstance(server, tuple | list) or len(server) < 2:
+    server: object = request.scope.get("server")
+    if not isinstance(server, Sequence) or len(server) < 2:
         return False
-    try:
-        accepted_port = int(server[1])
-    except TypeError, ValueError:
-        return False
-    return accepted_port == settings.claude_desktop_port
+    return server[1] == settings.claude_desktop_port
 
 
 async def resolve_provider(
@@ -125,6 +133,35 @@ def require_anthropic_proxy_auth(
         raise HTTPException(
             status_code=401,
             detail="Invalid proxy authentication token",
+        )
+
+
+def require_gemini_proxy_auth(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> None:
+    keys = request.query_params.getlist("key")
+    if len(keys) > 1:
+        raise HTTPException(
+            status_code=400, detail="Repeated key query credentials are unsupported"
+        )
+    if not settings.proxy_auth_enabled:
+        return
+    credential = request.headers.get("authorization")
+    bearer = credential is not None
+    if credential is None:
+        credential = request.headers.get("x-goog-api-key")
+    if credential is None:
+        credential = keys[0] if keys else None
+    if credential is None:
+        raise HTTPException(
+            status_code=401, detail="Missing proxy authentication token"
+        )
+    if not _proxy_token_matches(
+        credential, settings.proxy_auth_token, require_bearer=bearer
+    ):
+        raise HTTPException(
+            status_code=401, detail="Invalid proxy authentication token"
         )
 
 

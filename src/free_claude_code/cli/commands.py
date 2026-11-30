@@ -1,7 +1,6 @@
 """Implementations for installed Free Claude Code commands."""
 
 import errno
-import json
 import socket
 import threading
 import time
@@ -13,7 +12,6 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from loguru import logger
-from starlette.types import ASGIApp
 
 from free_claude_code.cli.local_http import open_local_request
 from free_claude_code.cli.process_registry import kill_all_best_effort
@@ -30,16 +28,14 @@ from free_claude_code.config.server_urls import (
 )
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.interprocess_lock import InterprocessFileLock
+from free_claude_code.core.json_types import load_json_value
 
 from .server_socket import ServerSockets
 
 if TYPE_CHECKING:
     import uvicorn
 
-    from free_claude_code.runtime.bootstrap import RuntimeASGIApp
-
 SERVER_GRACEFUL_SHUTDOWN_SECONDS = 5
-DESKTOP_LISTENER_JOIN_GRACE_SECONDS = 2
 DESKTOP_LISTENER_BIND_ATTEMPTS = 10
 DESKTOP_LISTENER_BIND_RETRY_SECONDS = 0.5
 _BROWSER_HANDOFF_SECONDS = 5.0
@@ -400,50 +396,43 @@ class ServerSupervisor:
             ):
                 server.should_exit = True
 
-        desktop_server, desktop_thread = self._start_desktop_listener(
-            asgi_app, settings
-        )
+        desktop = self._reserve_desktop_listener(settings)
         try:
             with logger.contextualize(instance_id=asgi_app.runtime.instance_id):
-                server.run(sockets=sockets)
+                server.run(sockets=[*sockets, *desktop.sockets] if desktop else sockets)
         finally:
             with self._lock:
                 if self._server is server:
                     self._server = None
                     self._ready_settings = None
                     self._ready_instance_id = None
-            self._stop_desktop_listener(desktop_server, desktop_thread)
+            if desktop is not None:
+                desktop.close()
 
         with self._lock:
             restart_requested = self._restart_generation != restart_generation
             stop_requested = self.stop_event.is_set()
         return restart_requested and not stop_requested and asgi_app.runtime.is_closed
 
-    def _start_desktop_listener(
-        self,
-        asgi_app: RuntimeASGIApp | ASGIApp,
-        settings: Settings,
-    ) -> tuple[uvicorn.Server | None, threading.Thread | None]:
-        """Run the optional Claude Desktop 3P listener beside the main server.
+    @staticmethod
+    def _reserve_desktop_listener(settings: Settings) -> ServerSockets | None:
+        """Bind the optional Claude Desktop 3P port for the main server to serve.
 
-        The listener shares the main ASGI app and runtime; requests are told
-        apart by the accepting socket port (``scope["server"]``).
+        One server and one event loop own both ports: the runtime's HTTP pools
+        and asyncio primitives are loop-bound, so a second loop fails as soon
+        as the two ports reuse one upstream connection. Requests are told apart
+        by the accepting socket (``scope["server"]``).
         """
-
-        import uvicorn
 
         port = desktop_listener_port(settings)
         if port is None:
-            return None, None
-        # Reserve the port synchronously: the previous generation's listener
-        # thread (or a still-exiting process) may hold it briefly after a
-        # restart, and a blind spawn would die on EADDRINUSE while the "port
-        # starting" log already claimed success. Only advertise once bound.
-        reserved: ServerSockets | None = None
+            return None
+        # The previous generation (or a still-exiting process) may hold the
+        # port briefly after a restart. Only advertise the listener once bound;
+        # its failure must never stop the main server.
         for attempt in range(1, DESKTOP_LISTENER_BIND_ATTEMPTS + 1):
             try:
                 reserved = ServerSockets.reserve(settings.host, port)
-                break
             except OSError as exc:
                 if (
                     exc.errno != errno.EADDRINUSE
@@ -457,7 +446,7 @@ class ServerSupervisor:
                         port,
                         exc,
                     )
-                    return None, None
+                    return None
                 logger.warning(
                     "Claude Desktop 3P listener port {} in use "
                     "(attempt {}/{}); retrying while the previous "
@@ -467,80 +456,13 @@ class ServerSupervisor:
                     DESKTOP_LISTENER_BIND_ATTEMPTS,
                 )
                 time.sleep(DESKTOP_LISTENER_BIND_RETRY_SECONDS)
-        if reserved is None:
-            return None, None
-        server = uvicorn.Server(
-            uvicorn.Config(
-                asgi_app,
-                host=settings.host,
-                port=port,
-                # The listener shares the main server's runtime, which owns
-                # asyncio locks bound to the main event loop. Running a second
-                # lifespan here would drive runtime.start()/close() from a
-                # second loop, fouling those locks and wedging startup or
-                # shutdown (update-apply full stop never completes and the
-                # guardian rolls back). Serve HTTP only; the main server owns
-                # the whole lifecycle.
-                lifespan="off",
-                log_level="debug",
-                log_config=(
-                    uvicorn.config.LOGGING_CONFIG if self._console_logging else None
-                ),
-                timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
-            )
-        )
-        thread = threading.Thread(
-            target=self._serve_desktop_listener,
-            args=(server, port, reserved.sockets),
-            name="fcc-claude-desktop-3p",
-            daemon=True,
-        )
-        try:
-            thread.start()
-        except BaseException:
-            reserved.close()
-            raise
-        logger.info(
-            "Claude Desktop 3P listener starting on {}",
-            local_claude_desktop_url(settings),
-        )
-        return server, thread
-
-    @staticmethod
-    def _serve_desktop_listener(
-        server: uvicorn.Server, port: int, sockets: list[socket.socket]
-    ) -> None:
-        """Serve the desktop listener; its failure must never kill the main server."""
-
-        try:
-            server.run(sockets=sockets)
-        except (SystemExit, Exception) as error:
-            logger.error(
-                "Claude Desktop 3P listener on port {} failed or stopped: {}. "
-                "The main FCC server is unaffected.",
-                port,
-                error,
-            )
-
-    @staticmethod
-    def _stop_desktop_listener(
-        server: uvicorn.Server | None,
-        thread: threading.Thread | None,
-    ) -> None:
-        """Drain the desktop listener before the generation returns."""
-
-        if server is None or thread is None:
-            return
-        server.should_exit = True
-        thread.join(
-            timeout=SERVER_GRACEFUL_SHUTDOWN_SECONDS
-            + DESKTOP_LISTENER_JOIN_GRACE_SECONDS
-        )
-        if thread.is_alive():
-            logger.warning(
-                "Claude Desktop 3P listener did not stop within the join grace; "
-                "leaving the daemon thread to exit on its own."
-            )
+            else:
+                logger.info(
+                    "Claude Desktop 3P listener starting on {}",
+                    local_claude_desktop_url(settings),
+                )
+                return reserved
+        return None
 
     def _request_runtime_restart(self) -> None:
         self.request_restart()
@@ -570,7 +492,7 @@ def _external_fcc_status(
     """Return the status payload an FCC instance reports on this port, or None for other servers."""
     url = f"{local_proxy_root_url(settings)}/admin/api/status"
     with open_local_request(Request(url), timeout=timeout) as response:
-        payload = json.loads(response.read().decode("utf-8"))
+        payload = load_json_value(response.read().decode("utf-8"))
     if not isinstance(payload, dict) or not (
         isinstance(payload.get("instance_id"), str)
         and len(payload["instance_id"]) == 32
@@ -596,10 +518,11 @@ def open_admin_when_ready(
             if status is None:
                 return False
             if status["status"] == "running" and not stop.is_set():
+                instance_id: str = status["instance_id"]
                 completed = _start_admin_browser(
                     settings,
                     lambda: not stop.is_set(),
-                    instance_id=status["instance_id"],
+                    instance_id=instance_id,
                 )
                 # This extra launcher is about to exit: allow a brief URL handoff.
                 handoff_deadline = time.monotonic() + _BROWSER_HANDOFF_SECONDS
@@ -608,7 +531,7 @@ def open_admin_when_ready(
                     if remaining <= 0 or completed.wait(min(0.05, remaining)):
                         break
                 return True
-        except HTTPError, ValueError, UnicodeError:
+        except HTTPError, ValueError:
             return False
         except URLError, OSError:
             pass

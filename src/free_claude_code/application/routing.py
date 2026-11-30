@@ -12,6 +12,7 @@ from free_claude_code.config.model_refs import (
     is_retired_model_ref,
     parse_model_name,
     parse_provider_type,
+    replace_retired_model_ref,
 )
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from free_claude_code.config.reasoning import ReasoningPreference
@@ -23,16 +24,23 @@ from free_claude_code.core.anthropic import (
     TokenCountRequest,
 )
 from free_claude_code.core.anthropic.passthrough import NativeMessagesRequest
+from free_claude_code.core.chat_completions.request import ChatRequest
 from free_claude_code.core.gateway_model_ids import (
     DESKTOP_MODEL_PREFIX,
     DESKTOP_NO_THINKING_PREFIX,
     decode_gateway_model_id,
 )
+from free_claude_code.core.gemini import GeminiRequest
 from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 from free_claude_code.core.reasoning import ReasoningPolicy
 from free_claude_code.core.trace import trace_event
 
-from .reasoning import resolve_reasoning_policy, resolve_responses_reasoning_policy
+from .reasoning import (
+    resolve_chat_reasoning_policy,
+    resolve_gemini_reasoning_policy,
+    resolve_reasoning_policy,
+    resolve_responses_reasoning_policy,
+)
 
 _ROUTE_SETTINGS = (
     ("fable", "model_fable", "reasoning_fable"),
@@ -151,6 +159,20 @@ class RoutedResponsesRequest:
 
 
 @dataclass(frozen=True, slots=True)
+class RoutedGeminiRequest:
+    request: GeminiRequest
+    resolved: ResolvedModelRoute
+    reasoning: ReasoningPolicy
+
+
+@dataclass(frozen=True, slots=True)
+class RoutedChatRequest:
+    request: ChatRequest
+    resolved: ResolvedModelRoute
+    reasoning: ReasoningPolicy
+
+
+@dataclass(frozen=True, slots=True)
 class RoutedTokenCountRequest:
     request: TokenCountRequest | NativeTokenCountRequest
     resolved: ResolvedModelRoute
@@ -256,7 +278,8 @@ class ModelRouter:
             decoded = decode_gateway_model_id(model_name)
         except ValueError:
             raise InvalidRequestError("Invalid Claude Desktop model ID") from None
-        candidate = (
+        # Retired selections are exact refs, so match them without the marker.
+        candidate = _strip_1m_suffix(
             f"{decoded.provider_id}/{decoded.provider_model}"
             if decoded is not None
             else model_name
@@ -265,6 +288,13 @@ class ModelRouter:
             return (
                 parse_provider_type(self._settings.model),
                 parse_model_name(self._settings.model),
+                decoded.force_reasoning_off if decoded is not None else False,
+            )
+        replacement = replace_retired_model_ref(candidate)
+        if replacement != candidate:
+            return (
+                parse_provider_type(replacement),
+                parse_model_name(replacement),
                 decoded.force_reasoning_off if decoded is not None else False,
             )
         if decoded is not None:
@@ -319,7 +349,7 @@ class ModelRouter:
 
         route = self._matched_route(claude_model_name)
         if route is not None:
-            model = getattr(self._settings, route[1])
+            model: object = getattr(self._settings, route[1])
             if isinstance(model, str):
                 return model
         return self._settings.model
@@ -331,7 +361,7 @@ class ModelRouter:
 
         route = self._matched_route(claude_model_name)
         if route is not None:
-            preference = getattr(self._settings, route[2])
+            preference: ReasoningPreference = getattr(self._settings, route[2])
             if preference is not ReasoningPreference.INHERIT:
                 return preference
         return self._settings.reasoning_policy
@@ -450,5 +480,29 @@ class ModelRouter:
             reasoning=resolve_responses_reasoning_policy(
                 routed,
                 resolved.reasoning_preference,
+            ),
+        )
+
+    def resolve_gemini_request(self, request: GeminiRequest) -> RoutedGeminiRequest:
+        resolved = self.resolve(request.model)
+        return RoutedGeminiRequest(
+            request=request.model_copy(
+                update={"model": resolved.primary.provider_model}, deep=True
+            ),
+            resolved=resolved,
+            reasoning=resolve_gemini_reasoning_policy(
+                request, resolved.reasoning_preference
+            ),
+        )
+
+    def resolve_chat_request(self, request: ChatRequest) -> RoutedChatRequest:
+        resolved = self.resolve(request.model)
+        return RoutedChatRequest(
+            request=request.model_copy(
+                update={"model": resolved.primary.provider_model}, deep=True
+            ),
+            resolved=resolved,
+            reasoning=resolve_chat_reasoning_policy(
+                request, resolved.reasoning_preference
             ),
         )

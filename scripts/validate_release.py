@@ -10,6 +10,11 @@ import zipfile
 from email.parser import BytesParser
 from pathlib import Path
 
+MACOS_TEMPLATES = {
+    f"src/free_claude_code/assets/macos/fcc-desktop-{architecture}"
+    for architecture in ("arm64", "x86_64")
+}
+
 
 def require_files(names: set[str], expected: set[str]) -> None:
     missing = expected - names
@@ -18,15 +23,22 @@ def require_files(names: set[str], expected: set[str]) -> None:
 
 
 def validate(directory: Path, version: str) -> None:
-    project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))[
-        "project"
-    ]
+    project: dict[str, object] = tomllib.loads(
+        Path("pyproject.toml").read_text(encoding="utf-8")
+    )["project"]
     name = project["name"]
+    if not isinstance(name, str):
+        raise ValueError("Release source must declare a project name")
     if not re.fullmatch(
         r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version
     ):
         raise ValueError("Expected a stable MAJOR.MINOR.PATCH release version")
-    if "version" in project or "version" not in project.get("dynamic", []):
+    dynamic = project.get("dynamic")
+    if (
+        "version" in project
+        or not isinstance(dynamic, list)
+        or "version" not in dynamic
+    ):
         raise ValueError("Release source must use dynamic version metadata")
     stem = f"{name.replace('-', '_')}-{version}"
     wheel_path = directory / f"{stem}-py3-none-any.whl"
@@ -47,6 +59,7 @@ def validate(directory: Path, version: str) -> None:
     sources = set(filter(None, tracked.split("\0")))
     if "src/free_claude_code/__init__.py" not in sources:
         raise ValueError("Missing tracked FCC package sources")
+    sources |= MACOS_TEMPLATES
     with zipfile.ZipFile(wheel_path) as archive:
         wheel = {
             file: archive.read(file)
@@ -73,9 +86,22 @@ def validate(directory: Path, version: str) -> None:
         | {f"{stem}/scripts/update/{script}" for script in updater_names}
         | {
             f"{stem}/{file}"
-            for file in ("pyproject.toml", "README.md", "LICENSE", "PKG-INFO")
+            for file in (
+                "pyproject.toml",
+                "README.md",
+                "LICENSE",
+                "PKG-INFO",
+                "scripts/build_macos_launcher.py",
+                "scripts/macos/launcher.m",
+            )
         },
     )
+    for template in MACOS_TEMPLATES:
+        data = wheel[template.removeprefix("src/")]
+        if not data or data != source[f"{stem}/{template}"]:
+            raise ValueError(
+                f"Native template differs between wheel and sdist: {template}"
+            )
     for data in (wheel[f"{wheel_info}/METADATA"], source[f"{stem}/PKG-INFO"]):
         metadata = BytesParser().parsebytes(data)
         if metadata["Name"] != name or metadata["Version"] != version:
@@ -94,11 +120,17 @@ def validate(directory: Path, version: str) -> None:
     print(f"Validated {wheel_path.name} and {sdist_path.name}")
 
 
+class _Arguments(argparse.Namespace):
+    directory: Path
+    version: str
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--version", required=True)
-    args = parser.parse_args()
+    args = _Arguments()
+    parser.parse_args(namespace=args)
     try:
         validate(args.directory, args.version)
     except (

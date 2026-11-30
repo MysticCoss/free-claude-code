@@ -6,8 +6,8 @@ Claude Desktop 3P listener enabled, the supervisor generation never
 exited after ``request_stop``. The listener ran a second lifespan on the
 shared ``RuntimeASGIApp``, driving ``runtime.start()``/``close()`` from a
 second event loop and fouling the runtime's loop-bound asyncio locks, so
-startup or shutdown wedged while the port looked alive. The listener now
-serves HTTP only (``lifespan="off"``); the main server owns the lifecycle.
+startup or shutdown wedged while the port looked alive. The main server now
+serves both ports, so one lifespan on one event loop owns the lifecycle.
 
 These tests run a real ``ServerSupervisor`` generation against the real
 application runtime on ephemeral ports and require it to exit promptly

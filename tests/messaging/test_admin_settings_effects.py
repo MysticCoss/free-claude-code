@@ -27,6 +27,8 @@ from free_claude_code.runtime.bootstrap import _create_transcriber
 from free_claude_code.runtime.messaging_service import MessagingService
 from free_claude_code.runtime.messaging_sqlite import SQLiteMessagingStore
 from free_claude_code.runtime.sqlite_database import SQLiteDatabase
+from tests.mock_calls import keyword_arguments
+from tests.wire_payload import string_payload
 
 
 @pytest.fixture(autouse=True)
@@ -120,9 +122,10 @@ async def test_allowed_dir_reaches_messaging_workflow_as_workspace_and_allowed_d
         settings, tmp_path
     )
     try:
-        workspace_path = cli_constructor.call_args.kwargs["workspace_path"]
+        options = keyword_arguments(cli_constructor.call_args)
+        workspace_path = string_payload(options["workspace_path"])
         assert workspace_path == os.path.abspath(str(allowed))
-        assert cli_constructor.call_args.kwargs["allowed_dirs"] == [workspace_path]
+        assert options["allowed_dirs"] == [workspace_path]
         assert Path(workspace_path).is_dir()
     finally:
         await _close(service, database)
@@ -138,7 +141,9 @@ async def test_max_message_log_entries_per_chat_wires_session_store_cap(
         settings, tmp_path
     )
     try:
-        session_store = workflow_constructor.call_args.kwargs["session_store"]
+        session_store = keyword_arguments(workflow_constructor.call_args)[
+            "session_store"
+        ]
         assert isinstance(session_store, SQLiteMessagingStore)
         for index in range(3):
             await session_store.record_message_id(
@@ -153,7 +158,7 @@ async def test_max_message_log_entries_per_chat_wires_session_store_cap(
 
 def _fake_riva_client(
     transcript: str,
-) -> tuple[SimpleNamespace, SimpleNamespace, MagicMock, MagicMock]:
+) -> tuple[SimpleNamespace, MagicMock, MagicMock, MagicMock]:
     response = SimpleNamespace(
         results=[
             SimpleNamespace(
@@ -164,11 +169,10 @@ def _fake_riva_client(
     asr_service = MagicMock()
     asr_service.offline_recognize.return_value = response
     auth = MagicMock()
-    client = SimpleNamespace(
-        Auth=MagicMock(return_value=auth),
-        ASRService=MagicMock(return_value=asr_service),
-        RecognitionConfig=MagicMock(return_value=object()),
-    )
+    client = MagicMock()
+    client.Auth.return_value = auth
+    client.ASRService.return_value = asr_service
+    client.RecognitionConfig.return_value = object()
     riva = SimpleNamespace(__path__=[], client=client)
     return riva, client, asr_service, auth
 

@@ -35,6 +35,7 @@ from free_claude_code.config.loader import clear_settings_cache
 from free_claude_code.config.model_refs import parse_provider_type
 from free_claude_code.config.server_urls import local_admin_url
 from free_claude_code.config.settings import Settings
+from free_claude_code.core.async_rwlock import AsyncReadWriteLock
 from free_claude_code.core.async_tasks import run_sync_owned
 from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.updates import update_capable
@@ -142,6 +143,7 @@ class ApplicationRuntime:
             for provider_id, manager in self._connected_accounts.items()
         }
         self._config_lock = asyncio.Lock()
+        self._config_publication = AsyncReadWriteLock()
         self._pending_fields: list[str] = []
         self._started = False
         self._instance_id = uuid.uuid4().hex
@@ -154,7 +156,7 @@ class ApplicationRuntime:
         self._http_ready = asyncio.Event()
         self._integrations = IntegrationService(
             provider_manager,
-            config_lock=self._config_lock,
+            config_publication=self._config_publication,
             is_draining=lambda: self._draining,
             has_pending_restart=lambda: bool(self._pending_fields),
         )
@@ -166,6 +168,10 @@ class ApplicationRuntime:
             transcriber=transcriber,
             transcriber_factory=transcriber_factory,
         )
+
+    @property
+    def integrations(self) -> IntegrationService:
+        return self._integrations
 
     @property
     def instance_id(self) -> str:
@@ -275,7 +281,7 @@ class ApplicationRuntime:
                         type(result).__name__,
                     )
             self._startup_tasks.clear()
-            async with self._config_lock:
+            async with self._config_lock, self._config_publication.write():
                 self._closed = await self._close_owned_resources()
             if self._closed:
                 self._started = False
@@ -313,20 +319,17 @@ class ApplicationRuntime:
             checks = await check_credentials(
                 prepared.settings, prepared.credential_submissions
             )
-            check_response: list[JsonObject] = [
-                {
+            check_response: list[JsonObject] = []
+            for check in checks:
+                entry: JsonObject = {
                     "key": check.key,
                     "index": check.index,
                     "status": check.status.value,
                     "message": check.message,
                 }
-                | (
-                    {"provider_id": check.provider_id}
-                    if check.provider_id is not None
-                    else {}
-                )
-                for check in checks
-            ]
+                if check.provider_id is not None:
+                    entry["provider_id"] = check.provider_id
+                check_response.append(entry)
             rejected = [
                 check for check in checks if check.status == CredentialStatus.REJECTED
             ]
@@ -367,114 +370,37 @@ class ApplicationRuntime:
         commit: Callable[[], Awaitable[JsonObject]],
     ) -> JsonObject:
         assert prepared.settings is not None
-        if prepared.pending_fields:
-            result = await commit()
-        else:
-            result: JsonObject = {}
+        async with self._config_publication.write():
+            if prepared.pending_fields:
+                result = await commit()
+            else:
+                result: JsonObject = {}
 
-            async def publish_commit() -> None:
-                result.update(await commit())
+                async def publish_commit() -> None:
+                    result.update(await commit())
 
-            await self.provider_manager.replace(
+                await self.provider_manager.replace(
+                    prepared.settings,
+                    commit=publish_commit,
+                    reason="admin_apply",
+                )
+            self._pending_fields = list(prepared.pending_fields)
+            automatic = bool(prepared.pending_fields and self._signal_restart())
+            if automatic:
+                self._pending_fields = []
+            result["restart"] = self._restart_metadata(
+                prepared.pending_fields,
                 prepared.settings,
-                commit=publish_commit,
-                reason="admin_apply",
+                automatic=automatic,
             )
-        self._pending_fields = list(prepared.pending_fields)
-        automatic = bool(prepared.pending_fields and self._signal_restart())
-        if automatic:
-            self._pending_fields = []
-        result["restart"] = self._restart_metadata(
-            prepared.pending_fields,
-            prepared.settings,
-            automatic=automatic,
-        )
-        result["credential_checks"] = check_response
-        return result
+            result["credential_checks"] = check_response
+            return result
 
     async def admin_config(self) -> JsonObject:
         return await self._configuration.admin_config()
 
     async def admin_values(self) -> ValueState:
         return await self._configuration.admin_values()
-
-    async def vscode_chat_status(self) -> JsonObject:
-        return await self._integrations.vscode_chat_status()
-
-    async def connect_vscode_chat(self) -> JsonObject:
-        return await self._integrations.connect_vscode_chat()
-
-    async def disconnect_vscode_chat(self) -> JsonObject:
-        return await self._integrations.disconnect_vscode_chat()
-
-    async def refresh_vscode_chat(self) -> JsonObject:
-        return await self._integrations.refresh_vscode_chat()
-
-    async def claude_vscode_status(self) -> JsonObject:
-        return await self._integrations.claude_vscode_status()
-
-    async def claude_onboarding_status(self) -> JsonObject:
-        return await self._integrations.claude_onboarding_status()
-
-    async def complete_claude_onboarding(self) -> JsonObject:
-        return await self._integrations.complete_claude_onboarding()
-
-    async def connect_claude_vscode(self) -> JsonObject:
-        return await self._integrations.connect_claude_vscode()
-
-    async def disconnect_claude_vscode(self) -> JsonObject:
-        return await self._integrations.disconnect_claude_vscode()
-
-    async def refresh_claude_vscode(self) -> JsonObject:
-        return await self._integrations.refresh_claude_vscode()
-
-    async def refresh_codex_integration(self) -> JsonObject:
-        return await self._integrations.refresh_codex_integration()
-
-    async def jetbrains_acp_status(self) -> JsonObject:
-        return await self._integrations.jetbrains_acp_status()
-
-    async def connect_jetbrains_acp(self) -> JsonObject:
-        return await self._integrations.connect_jetbrains_acp()
-
-    async def disconnect_jetbrains_acp(self) -> JsonObject:
-        return await self._integrations.disconnect_jetbrains_acp()
-
-    async def refresh_jetbrains_acp(self) -> JsonObject:
-        return await self._integrations.refresh_jetbrains_acp()
-
-    async def dsh_desktop_status(self) -> JsonObject:
-        return await self._integrations.dsh_desktop_status()
-
-    async def connect_dsh_desktop(self) -> JsonObject:
-        return await self._integrations.connect_dsh_desktop()
-
-    async def disconnect_dsh_desktop(self) -> JsonObject:
-        return await self._integrations.disconnect_dsh_desktop()
-
-    async def refresh_dsh_desktop(self) -> JsonObject:
-        return await self._integrations.refresh_dsh_desktop()
-
-    async def claude_desktop_status(self) -> JsonObject:
-        return await self._integrations.claude_desktop_status()
-
-    async def connect_claude_desktop(self) -> JsonObject:
-        return await self._integrations.connect_claude_desktop()
-
-    async def disconnect_claude_desktop(self) -> JsonObject:
-        return await self._integrations.disconnect_claude_desktop()
-
-    async def refresh_claude_desktop(self) -> JsonObject:
-        return await self._integrations.refresh_claude_desktop()
-
-    async def codex_integration_status(self) -> JsonObject:
-        return await self._integrations.codex_integration_status()
-
-    async def connect_codex(self) -> JsonObject:
-        return await self._integrations.connect_codex()
-
-    async def disconnect_codex(self) -> JsonObject:
-        return await self._integrations.disconnect_codex()
 
     async def admin_status(self) -> JsonObject:
         values = await self.admin_values()
@@ -508,7 +434,9 @@ class ApplicationRuntime:
             return {
                 "provider_id": provider_id,
                 "ok": False,
-                "message": _PROVIDER_CHECK_FAILURE_MESSAGE,
+                "message": result.failure_messages.get(
+                    provider_id, _PROVIDER_CHECK_FAILURE_MESSAGE
+                ),
             }
         return {
             "provider_id": provider_id,

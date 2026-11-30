@@ -4,7 +4,7 @@ import os
 import socket
 import subprocess
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +29,8 @@ class RunningServer:
 def find_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+        address: tuple[str, int] = sock.getsockname()
+        return address[1]
 
 
 @contextmanager
@@ -40,7 +41,7 @@ def start_server(
     env_unset: Iterable[str] = (),
     command: list[str] | None = None,
     name: str = "server",
-) -> Iterator[RunningServer]:
+) -> Generator[RunningServer]:
     port = find_free_port()
     config.results_dir.mkdir(parents=True, exist_ok=True)
     log_path = config.results_dir / f"{name}-{config.worker_id}-{port}.log"

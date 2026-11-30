@@ -1,6 +1,7 @@
 """The fork updater checks its own branch before authorizing installation."""
 
 from pathlib import Path
+from typing import Protocol
 
 import pytest
 
@@ -13,6 +14,12 @@ from free_claude_code.config.settings import Settings
 from free_claude_code.updater import check as update_check
 
 
+class RunCheck(Protocol):
+    def __call__(
+        self, *, available: bool = False, error: Exception | None = None
+    ) -> int: ...
+
+
 def _settings() -> Settings:
     return Settings(
         fcc_update_repo="MysticCoss/free-claude-code", fcc_update_branch="main"
@@ -20,11 +27,13 @@ def _settings() -> Settings:
 
 
 @pytest.fixture
-def run(monkeypatch: pytest.MonkeyPatch):
+def run(monkeypatch: pytest.MonkeyPatch) -> RunCheck:
     def run(*, available: bool = False, error: Exception | None = None) -> int:
         monkeypatch.setattr(update_check, "get_settings", _settings)
 
-        async def prepare(self, settings, launcher):
+        async def prepare(
+            self: object, settings: Settings, launcher: Path
+        ) -> tuple[dict[str, str], bool]:
             assert settings.fcc_update_repo == "MysticCoss/free-claude-code"
             assert launcher == Path("staged-launcher")
             if error is not None:
@@ -41,7 +50,9 @@ def run(monkeypatch: pytest.MonkeyPatch):
     return run
 
 
-def test_update_available_authorizes_the_staged_launcher(run, capsys) -> None:
+def test_update_available_authorizes_the_staged_launcher(
+    run: RunCheck, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert run(available=True) == update_check.UPDATE_AVAILABLE
 
     output = capsys.readouterr().out
@@ -49,7 +60,9 @@ def test_update_available_authorizes_the_staged_launcher(run, capsys) -> None:
     assert "MysticCoss/free-claude-code@main" in output
 
 
-def test_up_to_date_skips_installation(run, capsys) -> None:
+def test_up_to_date_skips_installation(
+    run: RunCheck, capsys: pytest.CaptureFixture[str]
+) -> None:
     assert run() == 0
 
     assert "up to date" in capsys.readouterr().out
@@ -64,13 +77,17 @@ def test_up_to_date_skips_installation(run, capsys) -> None:
         OSError("disk"),
     ],
 )
-def test_failures_never_authorize_installation(run, capsys, error) -> None:
+def test_failures_never_authorize_installation(
+    run: RunCheck, capsys: pytest.CaptureFixture[str], error: Exception
+) -> None:
     assert run(error=error) == 1
 
     assert "Could not check for FCC updates" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("argv", [[], ["a", "b"]])
-def test_launcher_path_argument_is_required(capsys, argv) -> None:
+def test_launcher_path_argument_is_required(
+    capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
     assert update_check.main(argv) == 1
     assert "usage" in capsys.readouterr().err

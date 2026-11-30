@@ -4,6 +4,7 @@ import pytest
 from playwright.sync_api import ConsoleMessage, Page, Route, ViewportSize, expect
 
 from e2e.provider_support import api_key_input, close_provider, open_provider
+from tests.wire_payload import object_payload, response_object, response_payload
 
 
 @pytest.mark.parametrize(
@@ -24,7 +25,7 @@ def test_retired_provider_is_absent_and_default_setup_remains_available(
     close_provider(page)
     page.get_by_role("button", name="Model Config", exact=True).click()
     expect(page.locator("#field-MODEL")).to_have_value(
-        "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
+        "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
     )
 
 
@@ -74,14 +75,10 @@ def test_missing_provider_configuration_opens_modal_and_focuses_exact_field(
     if desktop:
         sidebar = page.locator(".sidebar")
         expect(sidebar).to_have_css("position", "sticky")
-        assert (
-            round(
-                float(
-                    sidebar.evaluate("element => element.getBoundingClientRect().top")
-                )
-            )
-            == 0
+        sidebar_top: float = sidebar.evaluate(
+            "element => element.getBoundingClientRect().top"
         )
+        assert round(sidebar_top) == 0
 
 
 def test_desktop_sidebar_stays_pinned_at_document_bottom(
@@ -93,8 +90,8 @@ def test_desktop_sidebar_stays_pinned_at_document_bottom(
 
     page.evaluate("window.scrollTo(0, document.documentElement.scrollHeight)")
 
-    sidebar_top = float(
-        sidebar.evaluate("element => element.getBoundingClientRect().top")
+    sidebar_top: float = sidebar.evaluate(
+        "element => element.getBoundingClientRect().top"
     )
     assert sidebar_top == pytest.approx(0, abs=0.5)
 
@@ -144,9 +141,11 @@ def test_startup_model_count_handles_empty_and_single_model_catalogs(
     page: Page, admin_base_url: str, models: list[str]
 ) -> None:
     def status(route: Route) -> None:
-        data = route.fetch().json()
-        data["startup"]["providers"]["open_router"] = "ready"
-        data["cached_models"]["open_router"] = models
+        data = response_object(route.fetch())
+        object_payload(object_payload(data["startup"])["providers"])["open_router"] = (
+            "ready"
+        )
+        object_payload(data["cached_models"])["open_router"] = models
         route.fulfill(json=data)
 
     page.route("**/admin/api/status", status)
@@ -163,7 +162,7 @@ def test_delayed_startup_status_does_not_replace_a_manual_provider_check(
 ) -> None:
     _open_admin(page, admin_base_url, {"width": 1280, "height": 720})
     page.wait_for_function("!state.startupRequest && !state.startupTimer")
-    snapshot = page.request.get(f"{admin_base_url}/admin/api/status").json()
+    snapshot = response_payload(page.request.get(f"{admin_base_url}/admin/api/status"))
     startup: list[Route] = []
     manual: list[Route] = []
 
@@ -214,31 +213,75 @@ def test_delayed_startup_status_does_not_replace_a_manual_provider_check(
 
 
 @pytest.mark.parametrize("availability_first", [False, True])
+@pytest.mark.parametrize("discovery", ["starting", "ready", "failed"])
+@pytest.mark.parametrize("available", [False, True])
 def test_local_model_discovery_takes_precedence_over_reachability(
-    page: Page, admin_base_url: str, availability_first: bool
+    page: Page,
+    admin_base_url: str,
+    availability_first: bool,
+    discovery: str,
+    available: bool,
 ) -> None:
     startup: list[Route] = []
     availability: list[Route] = []
-    page.route("**/admin/api/status", lambda route: startup.append(route))
+
+    def status(route: Route) -> None:
+        if startup:
+            route.fulfill(json=snapshot)
+        else:
+            startup.append(route)
+
+    page.route("**/admin/api/status", status)
     page.route(
         "**/admin/api/providers/lmstudio/local-status",
         lambda route: availability.append(route),
     )
     _open_admin(page, admin_base_url, {"width": 1280, "height": 720})
     page.wait_for_function("!!state.startupRequest && !!state.localStatusRequest")
-    snapshot = page.request.get(f"{admin_base_url}/admin/api/status").json()
-    snapshot["startup"]["providers"]["lmstudio"] = "ready"
-    snapshot["cached_models"]["lmstudio"] = ["local-model"]
+    snapshot = response_object(page.request.get(f"{admin_base_url}/admin/api/status"))
+    object_payload(object_payload(snapshot["startup"])["providers"])["lmstudio"] = (
+        discovery
+    )
+    object_payload(snapshot["cached_models"])["lmstudio"] = ["local-model"]
+    primary = {
+        "starting": "Checking models…",
+        "ready": "1 model available",
+        "failed": "Could not load models. Check the provider's settings and retry.",
+    }[discovery]
+    probe = {
+        "status": "reachable" if available else "offline",
+        "base_url": "http://localhost:1234/v1",
+        "status_code": 200 if available else 503,
+        "probe_path": "/models",
+        "latency_ms": 12.5,
+    }
+    diagnostic = (
+        "Reachable: http://localhost:1234/v1"
+        if available
+        else "Unavailable: http://localhost:1234/v1 returned HTTP 503"
+    ) + " (GET /models, 12.5 ms)"
     result = page.locator('[data-provider-check-result="lmstudio"]')
+    detail = page.locator('[data-provider-availability-result="lmstudio"]')
+    dialog = open_provider(page, "lmstudio")
     if availability_first:
-        availability.pop().continue_()
-        expect(result).to_have_text("Reachable: http://localhost:1234/v1")
-    startup.pop(0).fulfill(json=snapshot)
-    expect(result).to_have_text("1 model available")
+        availability.pop().fulfill(json=probe)
+        expect(result).to_have_text(diagnostic)
+        expect(detail).to_be_hidden()
+    startup[0].fulfill(json=snapshot)
+    expect(result).to_have_text(primary)
     if not availability_first:
-        availability.pop().continue_()
+        availability.pop().fulfill(json=probe)
         page.wait_for_function("!state.localStatusRequest")
-        expect(result).to_have_text("1 model available")
+    expect(result).to_have_text(primary)
+    expect(detail).to_have_text(diagnostic)
+    expect(detail).to_have_class(
+        "provider-availability-result " + ("ok" if available else "error")
+    )
+    expect(dialog.locator("#providerDialogCheck")).to_have_text(primary)
+    expect(dialog.locator("#providerDialogAvailability")).to_have_text(diagnostic)
+    if discovery == "starting":
+        with page.expect_response("**/admin/api/status"):
+            page.evaluate("void refreshStartup()")
 
 
 def test_provider_check_failure_is_separate_and_never_exposes_exception_text(
@@ -263,8 +306,7 @@ def test_provider_check_failure_is_separate_and_never_exposes_exception_text(
 
     result = card.locator(".provider-check-result")
     expect(result).to_have_text(
-        "Unavailable: Could not refresh this provider's models. "
-        "Verify its configuration and access."
+        "Unavailable: Could not load models. Check the provider's settings and retry."
     )
     expect(card.get_by_role("button", name="Edit", exact=True)).to_have_class(
         "secondary-button"
@@ -300,7 +342,7 @@ def test_admin_loading_finishes_before_local_availability_checks(
 ) -> None:
     pending: list[Route] = []
 
-    def hold(route):
+    def hold(route: Route):
         pending.append(route)
         page.evaluate("window.localChecks = (window.localChecks || 0) + 1")
 
@@ -314,19 +356,19 @@ def test_admin_loading_finishes_before_local_availability_checks(
 
     page.wait_for_function("window.localChecks === 3")
     for route in pending:
-        payload = route.fetch().json()
+        payload = response_object(route.fetch())
         if payload["provider_id"] == "llamacpp":
             payload.update(status="offline", label="Offline", status_code=503)
         elif payload["provider_id"] == "ollama":
             payload.update(status="missing_url", label="Missing URL", base_url="")
         route.fulfill(json=payload)
-    expect(page.locator('[data-provider-check-result="lmstudio"]')).to_have_text(
+    expect(page.locator('[data-provider-availability-result="lmstudio"]')).to_have_text(
         "Reachable: http://localhost:1234/v1"
     )
-    expect(page.locator('[data-provider-check-result="llamacpp"]')).to_have_text(
+    expect(page.locator('[data-provider-availability-result="llamacpp"]')).to_have_text(
         "Unavailable: http://localhost:8080/v1 returned HTTP 503"
     )
-    expect(page.locator('[data-provider-check-result="ollama"]')).to_be_hidden()
+    expect(page.locator('[data-provider-availability-result="ollama"]')).to_be_hidden()
     expect(
         page.locator('[data-provider="lmstudio"]').get_by_role(
             "button", name="Edit", exact=True
@@ -361,11 +403,13 @@ def test_local_availability_failure_does_not_fail_admin_loading(
     for provider_id in ("lmstudio", "llamacpp", "ollama"):
         card = page.locator(f'[data-provider="{provider_id}"]')
         if provider_id == "lmstudio":
-            expect(card.locator(".provider-check-result")).to_have_text(
+            expect(card.locator(".provider-availability-result")).to_have_text(
                 "Availability check failed. Use Test to retry."
             )
         else:
-            expect(card.locator(".provider-check-result")).to_contain_text("Reachable:")
+            expect(card.locator(".provider-availability-result")).to_contain_text(
+                "Reachable:"
+            )
         expect(card.get_by_role("button", name="Edit", exact=True)).to_have_class(
             "secondary-button"
         )
@@ -377,6 +421,74 @@ def test_local_availability_failure_does_not_fail_admin_loading(
     )
     expect(page.locator("#messageArea")).to_have_text("")
     assert "private-diagnostic-marker" not in page.locator("body").inner_text()
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "viewport",
+    ({"width": 1280, "height": 720}, {"width": 390, "height": 844}),
+)
+def test_local_provider_diagnostics_are_visible_on_cards_and_in_the_dialog(
+    page: Page, admin_base_url: str, viewport: ViewportSize
+) -> None:
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    timeout_message = (
+        "The local provider availability check timed out. "
+        "Check that its server is responsive and retry."
+    )
+    results = {
+        "lmstudio": {
+            "provider_id": "lmstudio",
+            "status": "reachable",
+            "base_url": "http://localhost:1234/v1",
+            "probe_path": "/models",
+            "latency_ms": 12.5,
+            "error_type": None,
+        },
+        "llamacpp": {
+            "provider_id": "llamacpp",
+            "status": "offline",
+            "base_url": "http://localhost:8080/v1",
+            "status_code": 503,
+            "probe_path": "/models",
+            "latency_ms": 8,
+            "error_type": "http_error",
+        },
+        "ollama": {
+            "provider_id": "ollama",
+            "status": "offline",
+            "base_url": "http://localhost:11434",
+            "message": timeout_message,
+            "probe_path": "/api/tags",
+            "latency_ms": 1500,
+            "error_type": "timeout",
+            "private_diagnostic": "private-credential-marker",
+        },
+    }
+
+    def reply(route: Route) -> None:
+        provider_id = route.request.url.split("/")[-2]
+        route.fulfill(json=results[provider_id])
+
+    page.route("**/admin/api/providers/*/local-status", reply)
+    _open_admin(page, admin_base_url, viewport)
+
+    expect(page.locator('[data-provider-availability-result="lmstudio"]')).to_have_text(
+        "Reachable: http://localhost:1234/v1 (GET /models, 12.5 ms)"
+    )
+    expect(page.locator('[data-provider-availability-result="llamacpp"]')).to_have_text(
+        "Unavailable: http://localhost:8080/v1 returned HTTP 503 (GET /models, 8 ms)"
+    )
+    expected_timeout = f"Unavailable: {timeout_message} (GET /api/tags, 1500 ms)"
+    expect(page.locator('[data-provider-availability-result="ollama"]')).to_have_text(
+        expected_timeout
+    )
+    dialog = open_provider(page, "ollama")
+    expect(dialog.locator("#providerDialogAvailability")).to_have_text(expected_timeout)
+    expect(dialog.locator("#providerDialogAvailability")).to_be_in_viewport()
+    expect(dialog.get_by_role("button", name="Test", exact=True)).to_be_enabled()
+    assert "private-credential-marker" not in page.locator("body").inner_text()
     assert errors == []
 
 
@@ -421,7 +533,7 @@ def test_manual_provider_test_takes_precedence_over_automatic_availability(
             availability.pop().continue_()
     response.value.finished()
     page.evaluate("() => new Promise(requestAnimationFrame)")
-    other = page.locator('[data-provider-check-result="ollama"]')
+    other = page.locator('[data-provider-availability-result="ollama"]')
     if manual_finished:
         expect(result).to_have_text(
             "Unavailable: Could not refresh this provider's models."
@@ -480,11 +592,13 @@ def test_anthropic_standard_modal_groups_key_workspace_and_proxy(
     dialog.get_by_role("button", name="Save", exact=True).click()
     expect(dialog).not_to_be_visible()
     assert len(submissions) == 1
-    assert set(submissions[0]["values"]) == {
+    submitted = submissions[0]
+    assert isinstance(submitted, dict)
+    assert set(submitted["values"]) == {
         "ANTHROPIC_API_KEY",
         "ANTHROPIC_WORKSPACE_ID",
     }
-    assert submissions[0]["values"]["ANTHROPIC_API_KEY"]["entries"] == [
+    assert submitted["values"]["ANTHROPIC_API_KEY"]["entries"] == [
         {"value": "test-api-key"}
     ]
-    assert submissions[0]["values"]["ANTHROPIC_WORKSPACE_ID"] == "wrkspc_test"
+    assert submitted["values"]["ANTHROPIC_WORKSPACE_ID"] == "wrkspc_test"

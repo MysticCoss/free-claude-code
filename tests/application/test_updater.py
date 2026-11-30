@@ -1,8 +1,10 @@
 import base64
 import json
+import re
 import subprocess
 import sys
 import time
+import tomllib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -85,7 +87,9 @@ def test_snapshot_defaults_to_idle_when_no_state_exists(
     assert snapshot["branch"] == "main"
 
 
-def test_snapshot_marks_source_checkouts_incapable(monkeypatch, tmp_path: Path) -> None:
+def test_snapshot_marks_source_checkouts_incapable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(updater_module, "package_version", lambda: "0+unknown")
     service = _service(tmp_path, SpawnRecorder())
 
@@ -412,6 +416,24 @@ def test_guardian_scripts_ship_beside_the_updater_module() -> None:
     # (once before downloading, once after a successful install).
     assert sh.count('rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"') == 2
     assert "Remove-Item -LiteralPath $leftover -Recurse -Force" in ps1
+
+
+@pytest.mark.parametrize("script", ["update_guardian.ps1", "update_guardian.sh"])
+def test_guardian_refuses_every_installed_command(script: str) -> None:
+    # A running entry point keeps its executable open, so `uv tool install`
+    # cannot replace it: a command missing here fails the install half-way.
+    pyproject: dict[str, dict[str, dict[str, str]]] = tomllib.loads(
+        (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+    )
+    project = pyproject["project"]
+    commands = {*project["scripts"], *project["gui-scripts"]} - {"_fcc-update-check"}
+    text = Path(updater_module.__file__).with_name(script).read_text(encoding="utf-8")
+
+    listed = set(re.findall(r"(?<![\w-])fcc-[a-z]+(?![\w-])", text))
+
+    assert commands <= listed
 
 
 def test_win32_spawn_flags_hide_window_without_detaching() -> None:

@@ -4,6 +4,7 @@ import socket
 import time
 from collections.abc import Callable
 from pathlib import Path
+from typing import override
 
 import httpx
 import pytest
@@ -16,6 +17,7 @@ from free_claude_code.config.settings import Settings
 from free_claude_code.core.version import package_version
 from free_claude_code.runtime import application as runtime_application
 from tests.api.support import create_test_app, runtime_for_app
+from tests.wire_payload import decode_object, response_object, string_payload
 
 
 def _local_client(app: FastAPI) -> TestClient:
@@ -64,7 +66,7 @@ def _serve_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_update_status_reports_snapshot_fields(tmp_path: Path) -> None:
     app = _app(tmp_path, Calls())
 
-    body = _local_client(app).get("/admin/api/update").json()
+    body = response_object(_local_client(app).get("/admin/api/update"))
 
     assert body["capable"] is True
     assert body["current_version"] == package_version()
@@ -98,13 +100,14 @@ def test_update_check_fetches_and_caches(
     app = _app(tmp_path, Calls())
     client = _local_client(app)
 
-    body = client.post("/admin/api/update/check").json()
+    body = response_object(client.post("/admin/api/update/check"))
 
     assert body["latest_version"] == "99.0.0"
     assert body["update_available"] is True
 
     (tmp_path / "update" / "state.json").read_text(encoding="utf-8")
-    assert client.get("/admin/api/update").json()["latest_version"] == "99.0.0"
+    status = response_object(client.get("/admin/api/update"))
+    assert status["latest_version"] == "99.0.0"
 
 
 def test_update_check_surfaces_errors(
@@ -113,10 +116,10 @@ def test_update_check_surfaces_errors(
     _serve_unreachable(monkeypatch)
     app = _app(tmp_path, Calls())
 
-    body = _local_client(app).post("/admin/api/update/check").json()
+    body = response_object(_local_client(app).post("/admin/api/update/check"))
 
     assert body["latest_version"] is None
-    assert "Could not fetch the update source" in body["check_error"]
+    assert "Could not fetch the update source" in string_payload(body["check_error"])
 
 
 def test_update_apply_schedules_guardian_and_stops_after_response(
@@ -129,13 +132,13 @@ def test_update_apply_schedules_guardian_and_stops_after_response(
     response = _local_client(app).post("/admin/api/update/apply")
 
     assert response.status_code == 200
-    body = response.json()
+    body = response_object(response)
     assert body["scheduled"] is True
     assert body["from_version"] == package_version()
     assert body["target_version"] == "99.0.0"
     assert len(calls.spawn) == 1, "no real process may be spawned"
     assert calls.stop == 1, "the full stop runs as a background task"
-    state = json.loads((tmp_path / "update" / "state.json").read_text(encoding="utf-8"))
+    state = decode_object((tmp_path / "update" / "state.json").read_bytes())
     assert state["target_version"] == "99.0.0"
 
 
@@ -146,7 +149,7 @@ def test_update_apply_noop_when_up_to_date(
     calls = Calls()
     app = _app(tmp_path, calls)
 
-    body = _local_client(app).post("/admin/api/update/apply").json()
+    body = response_object(_local_client(app).post("/admin/api/update/apply"))
 
     assert body["scheduled"] is False
     assert calls.spawn == []
@@ -163,7 +166,7 @@ def test_update_apply_requires_a_process_owner(
     response = _local_client(app).post("/admin/api/update/apply")
 
     assert response.status_code == 409
-    assert "install" in response.json()["detail"]
+    assert "install" in string_payload(response_object(response)["detail"])
     assert calls.spawn == []
 
 
@@ -202,12 +205,13 @@ def test_update_disabled_for_source_checkouts(
     calls = Calls()
     app = _app(tmp_path, calls)
 
-    status = _local_client(app).get("/admin/api/update").json()
+    status = response_object(_local_client(app).get("/admin/api/update"))
     assert status["capable"] is False
 
     apply_response = _local_client(app).post("/admin/api/update/apply")
     assert apply_response.status_code == 409
-    assert "source checkout" in apply_response.json()["detail"]
+    detail = string_payload(response_object(apply_response)["detail"])
+    assert "source checkout" in detail
     assert calls.spawn == []
 
 
@@ -230,6 +234,7 @@ class _AlwaysAppliesService(UpdateService):
         )
         self.ticks = 0
 
+    @override
     async def run_auto_tick(self, settings: Settings) -> bool:
         self.ticks += 1
         return True
@@ -298,8 +303,11 @@ def test_supervisor_wires_process_stop_callback(
     recorded: dict[str, object] = {}
 
     def fake_build_asgi_app(
-        settings, *, restart_callback=None, process_stop_callback=None
-    ):
+        settings: Settings,
+        *,
+        restart_callback: object = None,
+        process_stop_callback: object = None,
+    ) -> None:
         recorded["stop"] = process_stop_callback
         raise RuntimeError("stop after capture")
 
@@ -313,8 +321,8 @@ def test_supervisor_wires_process_stop_callback(
     # An ephemeral port keeps this independent of any live FCC server.
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
-    settings = Settings(host="127.0.0.1", port=port)
+        address: tuple[str, int] = probe.getsockname()
+    settings = Settings(host="127.0.0.1", port=address[1])
 
     with pytest.raises(RuntimeError):
         supervisor._run_once(settings, open_admin_browser=False, restart_generation=0)

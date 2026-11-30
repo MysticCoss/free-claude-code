@@ -13,7 +13,6 @@ when the TTL has expired and never raises.
 
 import re
 import time
-from typing import Any
 
 import httpx
 from loguru import logger
@@ -76,7 +75,7 @@ def _normalize(raw: object) -> str | None:
     return None
 
 
-async def _get_json(client: Any, url: str) -> object | None:
+async def _get_json(client: httpx.AsyncClient, url: str) -> object:
     try:
         response = await client.get(
             url,
@@ -86,7 +85,8 @@ async def _get_json(client: Any, url: str) -> object | None:
             },
         )
         response.raise_for_status()
-        return response.json()
+        payload: object = response.json()
+        return payload
     except Exception:
         return None
 
@@ -97,9 +97,9 @@ def _field_version(payload: object, key: str) -> str | None:
     return _normalize(payload.get(key))
 
 
-async def _github_version(client: Any) -> str | None:
+async def _github_version(client: httpx.AsyncClient) -> str | None:
     return _field_version(await _get_json(client, _GITHUB_URL), "tag_name")
 
 
-async def _npm_version(client: Any) -> str | None:
+async def _npm_version(client: httpx.AsyncClient) -> str | None:
     return _field_version(await _get_json(client, _NPM_URL), "version")

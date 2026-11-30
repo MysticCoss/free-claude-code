@@ -26,11 +26,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Mirrors scripts/install.ps1 $FccCommands (retired entry points included).
+# Mirrors scripts/install.ps1 $FccCommands (retired entry points included),
+# except fcc-update: the command-line updater runs this guardian itself.
 $FccCommands = @(
     "fcc-desktop", "fcc-server", "fcc-claude", "fcc-codex", "fcc-pi",
     "fcc-opencode", "fcc-cline", "fcc-hermes", "fcc-dsh", "fcc-grok",
-    "fcc-muse", "fcc-aider", "fcc-init", "free-claude-code"
+    "fcc-muse", "fcc-aider", "fcc-agy", "fcc-doctor", "fcc-init",
+    "free-claude-code"
 )
 
 $script:ProgressState = @{ target_version = $TargetVersion }

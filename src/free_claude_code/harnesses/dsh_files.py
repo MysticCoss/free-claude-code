@@ -5,7 +5,7 @@ import io
 import os
 import stat
 import time
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -64,7 +64,7 @@ def read_yaml(path: Path, *, sequence: bool = False) -> CommentedMap | Commented
     except FileNotFoundError:
         source = ""
     try:
-        document = yaml_parser().load(source)
+        document: object = yaml_parser().load(source)
     except YAMLError, UnicodeError:
         # YAML parser messages can quote a line containing a credential.
         raise DshConfigError(
@@ -131,7 +131,7 @@ def write_yaml(
 
 
 @contextmanager
-def file_lock(path: Path, *, wait: float) -> Iterator[None]:
+def file_lock(path: Path, *, wait: float) -> Generator[None]:
     """Honor DSH's exclusive PID-file lock; leave stale takeover to DSH."""
     deadline = time.monotonic() + wait
     delay = 0.02

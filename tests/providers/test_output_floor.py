@@ -17,6 +17,7 @@ from free_claude_code.core.anthropic.stream_contracts import (
     parse_sse_text,
     text_content,
 )
+from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.openai_responses import ResponsesToolPolicy
 from free_claude_code.providers.openai_responses import OpenAIResponsesTransport
 from free_claude_code.providers.output_floor import (
@@ -24,6 +25,7 @@ from free_claude_code.providers.output_floor import (
     raise_output_tokens,
 )
 from tests.providers.support import REASONING_ON, immediate_admission
+from tests.wire_payload import decode_object, int_payload
 
 
 class _BadRequest(Exception):
@@ -66,7 +68,7 @@ def test_parse_floor_from_observed_message():
         ("minimum of 48 for max_completion_tokens", 48),
     ],
 )
-def test_parse_floor_various_phrasings(message, expected):
+def test_parse_floor_various_phrasings(message: str, expected: int) -> None:
     assert parse_output_token_floor(_BadRequest(message)) == expected
 
 
@@ -217,12 +219,12 @@ def _completed_sse() -> str:
 
 @pytest.mark.asyncio
 async def test_responses_transport_raises_to_floor_and_retries():
-    bodies: list[dict[str, object]] = []
+    bodies: list[JsonObject] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        body = json.loads(request.content)
+        body = decode_object(request.content)
         bodies.append(body)
-        if body.get("max_output_tokens", 0) < 16:
+        if int_payload(body["max_output_tokens"]) < 16:
             return httpx2.Response(400, json=_FLOOR_ERROR)
         return httpx2.Response(
             200,
@@ -246,7 +248,7 @@ async def test_responses_transport_raises_to_floor_and_retries():
     )
     try:
         output = [
-            event
+            frame
             async for event in transport.stream_messages(
                 MessagesRequest.model_validate(
                     {
@@ -260,6 +262,7 @@ async def test_responses_transport_raises_to_floor_and_retries():
                 response_model="public-model",
                 reasoning=REASONING_ON,
             )
+            for frame in event.frames
         ]
         assert text_content(parse_sse_text("".join(output))) == "ok"
         assert len(bodies) == 2
@@ -271,10 +274,10 @@ async def test_responses_transport_raises_to_floor_and_retries():
 
 @pytest.mark.asyncio
 async def test_responses_transport_does_not_retry_compliant_body_twice():
-    bodies: list[dict[str, object]] = []
+    bodies: list[JsonObject] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
-        bodies.append(json.loads(request.content))
+        bodies.append(decode_object(request.content))
         return httpx2.Response(
             200,
             headers={"content-type": "text/event-stream"},
@@ -304,7 +307,7 @@ async def test_responses_transport_does_not_retry_compliant_body_twice():
             }
         )
         output = [
-            event
+            frame
             async for event in transport.stream_messages(
                 request,
                 input_tokens=11,
@@ -312,6 +315,7 @@ async def test_responses_transport_does_not_retry_compliant_body_twice():
                 response_model="public-model",
                 reasoning=REASONING_ON,
             )
+            for frame in event.frames
         ]
         assert text_content(parse_sse_text("".join(output))) == "ok"
         assert len(bodies) == 1
