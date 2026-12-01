@@ -792,13 +792,13 @@ def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
         assert received == values, name
 
 
-@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
-def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> None:
-    """FCC on Windows is x64, also on Arm64 machines.
+_GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
 
-    Left to choose, uv ran the gate on a native interpreter there, and some
-    dependencies have no wheels for it: no update could pass the gate.
-    """
+
+def _win32_guardian_uv_calls(
+    tmp_path: Path, module_path: str | None = None
+) -> tuple[str, str]:
+    """Run a whole update on a local archive and return what it asks of uv."""
 
     archive = tmp_path / "archive.zip"
     with zipfile.ZipFile(archive, "w") as source:
@@ -821,7 +821,12 @@ def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> 
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     progress = tmp_path / "progress.json"
-    python_spec = "cpython-3.14.9-windows-x86_64-none"
+    environment = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(tools), os.environ["PATH"]]),
+    }
+    if module_path is not None:
+        environment["PSMODULEPATH"] = module_path
 
     result = subprocess.run(
         [
@@ -844,13 +849,13 @@ def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> 
             "-RelaunchB64",
             updater_module._NO_RELAUNCH_B64,
             "-PythonSpec",
-            python_spec,
+            _GUARDIAN_PYTHON,
             "-TestExclude",
             PYTEST_GATE_EXCLUDE,
             "-Cwd",
             str(tmp_path),
         ],
-        env={**os.environ, "PATH": os.pathsep.join([str(tools), os.environ["PATH"]])},
+        env=environment,
         capture_output=True,
         timeout=120,
     )
@@ -862,7 +867,52 @@ def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> 
     # cmd writes in the OEM code page: a profile path may not decode as UTF-8.
     calls = (tools / "calls.txt").read_text(encoding="utf-8", errors="replace")
     gate, install = calls.splitlines()
-    assert gate.startswith(f"run --python {python_spec} ")
+    return gate, install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> None:
+    """FCC on Windows is x64, also on Arm64 machines.
+
+    Left to choose, uv ran the gate on a native interpreter there, and some
+    dependencies have no wheels for it: no update could pass the gate.
+    """
+
+    gate, install = _win32_guardian_uv_calls(tmp_path)
+
+    assert gate.startswith(f"run --python {_GUARDIAN_PYTHON} ")
     assert " pytest " in gate
     assert install.startswith("tool install ")
-    assert f" --python {python_spec} " in install
+    assert f" --python {_GUARDIAN_PYTHON} " in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_survives_the_module_path_of_powershell_7(
+    tmp_path: Path,
+) -> None:
+    """FCC started from PowerShell 7 hands its module path to the guardian.
+
+    Windows PowerShell then loaded the Expand-Archive of PowerShell 7, which
+    needs a newer .NET: no update could be unpacked.
+    """
+
+    modules = tmp_path / "PowerShell 7 modules"
+    archive_module = modules / "Microsoft.PowerShell.Archive"
+    archive_module.mkdir(parents=True)
+    (archive_module / "Microsoft.PowerShell.Archive.psd1").write_text(
+        "@{ RootModule = 'Microsoft.PowerShell.Archive.psm1'; ModuleVersion = '1.2.5';"
+        " FunctionsToExport = 'Expand-Archive' }\n",
+        encoding="ascii",
+    )
+    (archive_module / "Microsoft.PowerShell.Archive.psm1").write_text(
+        "function Expand-Archive { throw 'This module needs a newer .NET.' }\n",
+        encoding="ascii",
+    )
+
+    gate, install = _win32_guardian_uv_calls(
+        tmp_path,
+        module_path=os.pathsep.join([str(modules), os.environ.get("PSMODULEPATH", "")]),
+    )
+
+    assert " pytest " in gate
+    assert install.startswith("tool install ")

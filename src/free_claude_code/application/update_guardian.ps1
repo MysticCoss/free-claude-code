@@ -176,7 +176,10 @@ try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
     Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $zipPath
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractRoot
+    # Not Expand-Archive: FCC started from PowerShell 7 hands down its module
+    # path, and the Expand-Archive found there fails in Windows PowerShell.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractRoot)
     $srcDir = Get-ChildItem -LiteralPath $extractRoot -Directory | Select-Object -First 1
     if (-not $srcDir) {
         throw "The update archive did not contain a source directory."
