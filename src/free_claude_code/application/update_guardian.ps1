@@ -60,8 +60,8 @@ function Update-ProgressFile {
 }
 
 function ConvertTo-NativeArgument {
-    # Start-Process joins -ArgumentList with bare spaces, so a value holding one
-    # (the pytest -k expression, a profile path) must carry its own quotes.
+    # A command line is one string, so a value holding a space (the pytest -k
+    # expression, a profile path) must carry its own quotes.
     param([string]$Value)
     if ($Value -and $Value -notmatch '[\s"]') { return $Value }
     # Backslashes are literal unless a quote follows; then each one is doubled.
@@ -102,29 +102,37 @@ function Invoke-LoggedProcess {
         [int]$TimeoutSeconds = 0,
         [string]$WorkingDirectory = ""
     )
-    $startParams = @{
-        FilePath             = $FilePath
-        ArgumentList         = @($ProcessArguments | ForEach-Object { ConvertTo-NativeArgument $_ })
-        WorkingDirectory     = $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
-        NoNewWindow          = $true
-        PassThru             = $true
-        RedirectStandardOutput = $OutFile
-        RedirectStandardError  = $ErrFile
-    }
-    $proc = Start-Process @startParams
-    $null = $proc.Handle
-    if ($TimeoutSeconds -gt 0) {
+    # Not Start-Process: it finds the process again by its number, and the exit
+    # code of one that has ended by then is lost.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $FilePath
+    $info.Arguments = @($ProcessArguments | ForEach-Object { ConvertTo-NativeArgument $_ }) -join " "
+    $info.WorkingDirectory = $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $logs = @($OutFile, $ErrFile | ForEach-Object {
+        New-Object System.IO.FileStream($_, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
+    })
+    try {
+        $proc = [System.Diagnostics.Process]::Start($info)
+        $copies = [System.Threading.Tasks.Task[]]@(
+            $proc.StandardOutput.BaseStream.CopyToAsync($logs[0]),
+            $proc.StandardError.BaseStream.CopyToAsync($logs[1])
+        )
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         while (-not $proc.WaitForExit(1000)) {
-            if ((Get-Date) -gt $deadline) {
+            if ($TimeoutSeconds -gt 0 -and (Get-Date) -gt $deadline) {
                 try { $proc.Kill() } catch { }
                 return -99
             }
         }
-    } else {
-        $proc.WaitForExit()
+        # Something the process left behind may hold its output open for good.
+        try { $null = [System.Threading.Tasks.Task]::WaitAll($copies, 5000) } catch { }
+        return $proc.ExitCode
+    } finally {
+        foreach ($log in $logs) { $log.Dispose() }
     }
-    return $proc.ExitCode
 }
 
 try {

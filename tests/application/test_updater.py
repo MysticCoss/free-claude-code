@@ -793,6 +793,115 @@ def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
         assert received == values, name
 
 
+_LOGGED_PROCESS_HARNESS = r"""
+param([string]$Guardian, [string]$Python, [string]$Area, [string]$Cases)
+$ErrorActionPreference = "Stop"
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Guardian, [ref]$null, [ref]$null)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($function in $ast.FindAll($isFunction, $false)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+# A busy machine: a short process has ended before anyone looks at it.
+function Start-Process {
+    param(
+        $FilePath, $ArgumentList, $WorkingDirectory, [switch]$NoNewWindow,
+        [switch]$PassThru, $RedirectStandardOutput, $RedirectStandardError
+    )
+    $started = Microsoft.PowerShell.Management\Start-Process @PSBoundParameters
+    Start-Sleep -Milliseconds 500
+    $started
+}
+$list = Get-Content -LiteralPath $Cases -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($case in $list) {
+    $exit = Invoke-LoggedProcess -FilePath $Python -ProcessArguments @("-c", $case.code) `
+        -OutFile (Join-Path $Area "$($case.name).out") -ErrFile (Join-Path $Area "$($case.name).err") `
+        -TimeoutSeconds $case.timeout
+    Write-Output "$($case.name)=$exit"
+}
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> None:
+    """``Start-Process`` finds the process again by its number.
+
+    The exit code of one that had ended by then was lost, so on a busy machine a
+    gate that passed at once was red: "pytest failed (exit )".
+    """
+
+    area = tmp_path / "José's 测试 dir"
+    area.mkdir()
+    size = 300_000
+    sources: dict[str, tuple[str, int]] = {
+        "passes": ("", 60),
+        "fails": ("raise SystemExit(7)", 60),
+        "without limit": ("raise SystemExit(5)", 0),
+        "much output": (
+            f"import sys; sys.stdout.write('o' * {size}); sys.stderr.write('e' * {size})",
+            60,
+        ),
+        "too long": ("import time; print('begun', flush=True); time.sleep(20)", 2),
+        "leaves a child": (
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(20)'], stdout=sys.stdout, stderr=sys.stderr); "
+            "print('done', flush=True); raise SystemExit(3)",
+            60,
+        ),
+    }
+    cases = area / "cases.json"
+    cases.write_text(
+        json.dumps(
+            [
+                {"name": name, "code": code, "timeout": timeout}
+                for name, (code, timeout) in sources.items()
+            ]
+        ),
+        encoding="utf-8",
+    )
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(_LOGGED_PROCESS_HARNESS, encoding="ascii")
+
+    begun = time.monotonic()
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness),
+            "-Guardian",
+            str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
+            "-Python",
+            sys.executable,
+            "-Area",
+            str(area),
+            "-Cases",
+            str(cases),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert dict(
+        line.split("=") for line in result.stdout.decode("ascii").splitlines()
+    ) == {
+        "passes": "0",
+        "fails": "7",
+        "without limit": "5",
+        "much output": "0",
+        "too long": "-99",
+        "leaves a child": "3",
+    }
+    assert (area / "much output.out").read_bytes() == b"o" * size
+    assert (area / "much output.err").read_bytes() == b"e" * size
+    assert (area / "too long.out").read_bytes().split() == [b"begun"]
+    assert (area / "leaves a child.out").read_bytes().split() == [b"done"]
+    # Nobody waits until the last holder of the output is gone.
+    assert time.monotonic() - begun < 20
+
+
 _GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
 
 
