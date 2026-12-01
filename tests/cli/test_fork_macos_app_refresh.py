@@ -1,9 +1,11 @@
 """An in-app update keeps the installed macOS application working."""
 
 import os
+import platform
 import plistlib
 import subprocess
 import sys
+import sysconfig
 from pathlib import Path
 
 import pytest
@@ -11,15 +13,27 @@ import pytest
 from free_claude_code.cli import macos_app, macos_app_refresh
 from free_claude_code.cli.desktop_assets import app_icon_bytes
 
-SETTINGS = {
-    "PythonExecutable": "/venv/bin/python",
-    "PythonLibrary": "/managed/libpython3.14.dylib",
-    "PythonVersion": "3.14.11",
+SERIES = f"{sys.version_info.major}.{sys.version_info.minor}"
+LIBRARY = "/managed/libpython.dylib"
+OTHER_SERIES = {
+    "PythonLibrary": "/managed/another series.dylib",
+    "PythonVersion": "3.1.1",
 }
+
+
+def settings(**changes: str) -> dict[str, str]:
+    return {
+        "PythonExecutable": str(Path(sys.executable).absolute()),
+        "PythonLibrary": LIBRARY,
+        "PythonVersion": f"{SERIES}.1",
+        **changes,
+    }
 
 
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home whose installed Python library is an older patch release."""
+
     home = tmp_path / "home's 日本語"
     home.mkdir()
     package = tmp_path / "package"
@@ -28,24 +42,33 @@ def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     def package_files(name: str) -> Path:
         return package
 
+    def library_version(library: Path) -> str | None:
+        versions = {
+            Path(LIBRARY): f"{SERIES}.1",
+            Path(OTHER_SERIES["PythonLibrary"]): OTHER_SERIES["PythonVersion"],
+        }
+        return versions.get(library)
+
     monkeypatch.setattr(macos_app_refresh.Path, "home", lambda: home)
     monkeypatch.setattr(macos_app_refresh, "files", package_files)
-    monkeypatch.setattr(macos_app, "runtime_settings", lambda: (SETTINGS, "arm64"))
+    monkeypatch.setattr(macos_app_refresh, "_library_version", library_version)
+    monkeypatch.setattr(macos_app, "runtime_settings", lambda: (settings(), "arm64"))
     return home
 
 
-def make_app(home: Path, settings: dict[str, str] | None, script: bool = False) -> Path:
+def make_app(
+    home: Path,
+    runtime: dict[str, str] | list[str] | None = None,
+    executable: bytes = b"\xcf\xfa\xed\xfe native",
+) -> Path:
     app = home / "Applications/Free Claude Code.app"
     (app / "Contents/MacOS").mkdir(parents=True)
     (app / "Contents/Resources").mkdir()
-    (app / "Contents/MacOS/fcc-desktop").write_bytes(
-        b"#!/bin/sh\nexec fcc-desktop\n" if script else b"\xcf\xfa\xed\xfe native"
-    )
-    marker = "Contents" if script else "Contents/Resources"
-    (app / marker / macos_app.OWNER_FILE).write_text(macos_app.BUNDLE_ID + "\n")
-    if settings is not None:
+    (app / "Contents/MacOS/fcc-desktop").write_bytes(executable)
+    (app / "Contents/Resources" / macos_app.OWNER_FILE).write_text(macos_app.BUNDLE_ID)
+    if runtime is not None:
         with (app / "Contents/Resources/runtime.plist").open("wb") as stream:
-            plistlib.dump(settings, stream)
+            plistlib.dump(runtime, stream)
     return app
 
 
@@ -57,37 +80,66 @@ def contents(app: Path) -> dict[str, bytes]:
     }
 
 
-@pytest.mark.parametrize("script", [True, False])
-def test_an_app_that_runs_this_installation_is_left_alone(
-    home: Path, script: bool
-) -> None:
-    app = make_app(home, None if script else SETTINGS, script)
+def assert_kept(app: Path) -> None:
     before = contents(app)
     macos_app_refresh.refresh()
     assert contents(app) == before
     assert list(app.parent.iterdir()) == [app]
 
 
-@pytest.mark.parametrize(
-    "change", ["version", "missing", "broken", "truncated", "unmanaged"]
-)
-def test_an_app_bound_to_another_python_becomes_a_script(
-    home: Path, monkeypatch: pytest.MonkeyPatch, change: str
+def test_a_script_is_kept(home: Path) -> None:
+    app = make_app(home, executable=b"#!/bin/sh\nexec fcc-desktop\n")
+    # Where the installer of the time put it.
+    marker = app / "Contents/Resources" / macos_app.OWNER_FILE
+    marker.rename(app / "Contents" / macos_app.OWNER_FILE)
+    assert_kept(app)
+
+
+def test_a_native_app_outlives_a_patch_release_of_python(
+    home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    settings = {**SETTINGS, "PythonVersion": "3.14.10"}
-    app = make_app(home, None if change == "missing" else settings)
-    if change == "broken":
-        (app / "Contents/Resources/runtime.plist").write_bytes(b"not a plist")
-    if change == "truncated":
-        (app / "Contents/Resources/runtime.plist").write_bytes(
-            b'<?xml version="1.0"?><plist version="1.0"><dict>'
-        )
-    if change == "unmanaged":
+    """Only a native app is sure to show its menu-bar icon.
 
-        def unmanaged() -> tuple[dict[str, str], str]:
-            raise ValueError("The managed Python shared library is unavailable.")
+    It still starts FCC after an update to another patch release, and a source
+    build has no launcher to replace it with.
+    """
 
-        monkeypatch.setattr(macos_app, "runtime_settings", unmanaged)
+    newer = settings(PythonVersion=f"{SERIES}.2", PythonLibrary="/managed/new.dylib")
+    monkeypatch.setattr(macos_app, "runtime_settings", lambda: (newer, "arm64"))
+    assert_kept(make_app(home, settings()))
+
+
+def test_the_app_of_another_installation_is_kept(home: Path, tmp_path: Path) -> None:
+    other = tmp_path / "other venv/bin/python"
+    other.parent.mkdir(parents=True)
+    other.write_bytes(b"python")
+    assert_kept(
+        make_app(home, settings(PythonExecutable=str(other), PythonVersion="3.1.1"))
+    )
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [
+        pytest.param(settings(PythonLibrary="/removed.dylib"), id="library removed"),
+        pytest.param(settings(PythonVersion=f"{SERIES}.2"), id="library replaced"),
+        pytest.param(settings(**OTHER_SERIES), id="another Python 3.x"),
+        pytest.param(
+            settings(PythonExecutable="/no/such/python"), id="installation removed"
+        ),
+        pytest.param({}, id="no settings"),
+        pytest.param([], id="not settings"),
+        pytest.param(b"not a plist", id="broken"),
+        pytest.param(b'<?xml version="1.0"?><plist><dict>', id="truncated"),
+        pytest.param(None, id="missing"),
+    ],
+)
+def test_an_app_that_cannot_start_fcc_becomes_a_script(
+    home: Path, runtime: dict[str, str] | list[str] | bytes | None
+) -> None:
+    app = make_app(home, None if isinstance(runtime, bytes) else runtime)
+    if isinstance(runtime, bytes):
+        (app / "Contents/Resources/runtime.plist").write_bytes(runtime)
 
     macos_app_refresh.refresh()
 
@@ -107,17 +159,16 @@ def test_an_app_bound_to_another_python_becomes_a_script(
     assert info["LSUIElement"] and info["LSMultipleInstancesProhibited"]
     assert files["Contents/Resources/AppIcon.icns"] == app_icon_bytes(".icns")
     assert macos_app.is_owned(app)
-    assert list(app.parent.iterdir()) == [app]
     assert not (home / "Desktop").exists()
     # A second update has nothing left to do.
-    macos_app_refresh.refresh()
-    assert contents(app) == files
+    assert_kept(app)
 
 
+@pytest.mark.parametrize("managed", [True, False])
 def test_a_packaged_native_launcher_is_preferred(
-    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed: bool
 ) -> None:
-    make_app(home, {**SETTINGS, "PythonVersion": "3.14.10"})
+    app = make_app(home, settings(**OTHER_SERIES))
     template = tmp_path / "package/assets/macos/fcc-desktop-arm64"
     template.parent.mkdir(parents=True)
     template.write_bytes(b"native")
@@ -126,9 +177,16 @@ def test_a_packaged_native_launcher_is_preferred(
     def install(*, desktop_link: bool = True) -> None:
         installed.append(desktop_link)
 
+    def unmanaged() -> tuple[dict[str, str], str]:
+        raise ValueError("The managed Python shared library is unavailable.")
+
     monkeypatch.setattr(macos_app, "install", install)
+    if not managed:
+        monkeypatch.setattr(macos_app, "runtime_settings", unmanaged)
     macos_app_refresh.refresh()
-    assert installed == [False]
+    assert installed == ([False] if managed else [])
+    script = (app / "Contents/MacOS/fcc-desktop").read_bytes().startswith(b"#!")
+    assert script == (not managed)
 
 
 @pytest.mark.parametrize("owned", [None, False])
@@ -146,7 +204,7 @@ def test_only_an_app_of_fcc_is_touched(home: Path, owned: bool | None) -> None:
 def test_a_failed_rebuild_keeps_the_app(
     home: Path, monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    app = make_app(home, {**SETTINGS, "PythonVersion": "3.14.10"})
+    app = make_app(home, settings(**OTHER_SERIES))
     before = contents(app)
     if failure == "icon":
 
@@ -172,7 +230,7 @@ def test_a_failed_rebuild_keeps_the_app(
 def test_a_failed_restore_keeps_the_previous_app(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    app = make_app(home, {**SETTINGS, "PythonVersion": "3.14.10"})
+    app = make_app(home, settings(**OTHER_SERIES))
     before = contents(app)
     rename = Path.rename
 
@@ -197,8 +255,9 @@ def test_the_script_starts_the_installed_command(
     command = binary / "fcc-desktop"
     command.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n', encoding="utf-8")
     command.chmod(0o755)
+    app = make_app(home, settings(**OTHER_SERIES))
     monkeypatch.setattr(macos_app_refresh.sys, "executable", str(binary / "python"))
-    app = make_app(home, {**SETTINGS, "PythonVersion": "3.14.10"})
+    (app / "Contents/Resources/runtime.plist").unlink()
 
     macos_app_refresh.refresh()
 
@@ -211,3 +270,19 @@ def test_the_script_starts_the_installed_command(
     )
     assert result.stdout.splitlines() == [str(command), "--auto-started", "two words"]
     assert os.access(app / "Contents/MacOS/fcc-desktop", os.X_OK)
+
+
+def test_a_python_library_is_asked_for_its_version(tmp_path: Path) -> None:
+    name: object = sysconfig.get_config_var("LDLIBRARY")
+    library = (
+        Path(sys.base_prefix) / f"python{SERIES.replace('.', '')}.dll"
+        if sys.platform == "win32"
+        else Path(sys.base_prefix) / "lib" / str(name)
+    )
+    assert macos_app_refresh._library_version(tmp_path / "missing.dylib") is None
+    broken = tmp_path / "broken.dylib"
+    broken.write_bytes(b"not a library")
+    assert macos_app_refresh._library_version(broken) is None
+    if library.suffix == ".a" or not library.is_file():
+        pytest.skip("this Python has no shared library")
+    assert macos_app_refresh._library_version(library) == platform.python_version()

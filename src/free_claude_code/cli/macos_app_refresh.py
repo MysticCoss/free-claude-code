@@ -1,14 +1,16 @@
 """Keep an installed macOS application working after an in-app update.
 
-Releases carry a native launcher that is compiled for one exact Python. This fork
-updates itself from its source archive, which has none, so an application that
-the new Python cannot run becomes a script that starts ``fcc-desktop``. It is the
-kind of application the installer made before there was a native launcher.
+Releases carry a native launcher that is compiled for one exact Python, and the
+menu-bar icon may appear only in an application that has one. This fork updates
+itself from its source archive, which has no launcher: the installed application
+is kept for as long as it can start FCC. One that cannot becomes a script that
+starts ``fcc-desktop``, so that FCC runs until the installer is run again.
 """
 
 import plistlib
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 from importlib.resources import files
@@ -18,14 +20,21 @@ from xml.parsers.expat import ExpatError
 from free_claude_code.cli import macos_app
 from free_claude_code.cli.desktop_assets import export_app_icon
 
+_ASK_VERSION = """\
+import ctypes, sys
+version = ctypes.CDLL(sys.argv[1]).Py_GetVersion
+version.restype = ctypes.c_char_p
+print(version().split()[0].decode())
+"""
+
 
 def refresh() -> None:
-    """Rebuild the application only if this installation could not run it."""
+    """Replace the application only if it can no longer start FCC."""
 
     app = Path.home() / "Applications/Free Claude Code.app"
     if not macos_app.is_owned(app):
         raise ValueError(f"No app managed by Free Claude Code exists at {app}.")
-    if _runs_this_installation(app):
+    if _starts(app):
         return
     if _native_launcher_packaged():
         # The Desktop stays as it is: nobody may be there to answer when macOS
@@ -35,19 +44,44 @@ def refresh() -> None:
         _replace_with_script(app)
 
 
-def _runs_this_installation(app: Path) -> bool:
+def _starts(app: Path) -> bool:
     contents = app / "Contents"
-    executable = contents / "MacOS/fcc-desktop"
     try:
-        if executable.read_bytes().startswith(b"#!"):
+        if (contents / "MacOS/fcc-desktop").read_bytes().startswith(b"#!"):
             # A script starts whatever is installed; it names no Python.
             return True
         with (contents / "Resources/runtime.plist").open("rb") as stream:
-            installed: object = plistlib.load(stream)
-        settings, _architecture = macos_app.runtime_settings()
+            runtime: object = plistlib.load(stream)
     except OSError, ValueError, ExpatError:
         return False
-    return installed == settings
+    if not isinstance(runtime, dict):
+        return False
+    executable = Path(str(runtime.get("PythonExecutable")))
+    library = Path(str(runtime.get("PythonLibrary")))
+    version = str(runtime.get("PythonVersion"))
+    if executable != Path(sys.executable).absolute():
+        # The application of another installation, if there is one.
+        return executable.is_file()
+    # The launcher stays with the patch release it was built for. That release
+    # runs the packages of this installation while both are the same Python 3.x.
+    series = f"{sys.version_info.major}.{sys.version_info.minor}."
+    return version.startswith(series) and _library_version(library) == version
+
+
+def _library_version(library: Path) -> str | None:
+    """Ask the library itself, as the launcher does before it trusts it."""
+
+    try:
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", _ASK_VERSION, str(library)],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+            check=True,
+        )
+    except OSError, subprocess.SubprocessError:
+        return None
+    return result.stdout.strip()
 
 
 def _native_launcher_packaged() -> bool:

@@ -40,7 +40,12 @@ DONE_TS=""
 # Look for uv where it usually lives; the relaunched FCC keeps the PATH it had.
 RELAUNCH_PATH="$PATH"
 if ! command -v uv >/dev/null 2>&1; then
-    PATH="$PATH:${XDG_BIN_HOME:-${HOME:-}/.local/bin}:${HOME:-}/.local/bin:${CARGO_HOME:-${HOME:-}/.cargo}/bin:/opt/homebrew/bin:/usr/local/bin"
+    for directory in "${XDG_BIN_HOME:-}" "${HOME:-}/.local/bin" "${CARGO_HOME:-${HOME:-}/.cargo}/bin" /opt/homebrew/bin /usr/local/bin; do
+        if [ -x "$directory/uv" ]; then
+            PATH="$PATH:$directory"
+            break
+        fi
+    done
 fi
 
 # On macOS the installer uses uv's own Python builds only: the app loads their
@@ -98,8 +103,8 @@ fail() {
 }
 
 refresh_macos_app() {
-    # The app may be bound to the Python it was built with, so the installer
-    # rebuilds it on every update. Without an app there is nothing to rebuild.
+    # The app may be bound to a Python that this update has taken away from it.
+    # Without an app there is nothing to repair.
     local tool_bin
     [ "$(uname -s)" = "Darwin" ] || return 0
     [ -d "${HOME:-}/Applications/Free Claude Code.app" ] || return 0

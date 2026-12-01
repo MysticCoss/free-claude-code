@@ -980,6 +980,7 @@ def _run_posix_guardian(
     uv.parent.mkdir(parents=True, exist_ok=True)
     _executable(
         uv,
+        f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
         f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n",
     )
@@ -1068,8 +1069,14 @@ def test_posix_guardian_finds_uv_without_a_login_shell(
     assert install.startswith("uv tool install --force ")
     assert "--managed-python" not in gate + install
     assert gate.endswith("(preference)") and install.endswith("(preference)")
-    # Only the update looks further: FCC comes back with the PATH it had.
+    # Only the update looks further, and only where uv is: whatever else is
+    # installed there would join the gate. FCC comes back with the PATH it had.
     assert path == str(tmp_path / "system")
+    searched = (tmp_path / "path of uv.txt").read_text(encoding="utf-8")
+    added = (
+        "" if directory == "system" else f":{tmp_path / 'home of a user'}/{directory}"
+    )
+    assert searched == path + added
 
 
 @_POSIX_ONLY
@@ -1096,10 +1103,10 @@ def test_posix_guardian_reports_a_missing_uv(tmp_path: Path) -> None:
     ("system", "app", "refreshed"),
     [("Darwin", True, True), ("Darwin", False, False), ("Linux", True, False)],
 )
-def test_posix_guardian_rebuilds_an_installed_macos_app(
+def test_posix_guardian_repairs_an_installed_macos_app(
     tmp_path: Path, system: str, app: bool, refreshed: bool
 ) -> None:
-    """The app names the Python it was built with; an update may replace that."""
+    """The app may be bound to a Python that the update has replaced."""
 
     state, calls, _path, output = _run_posix_guardian(tmp_path, system=system, app=app)
 
@@ -1129,7 +1136,7 @@ def test_posix_guardian_uses_only_managed_pythons_on_macos(tmp_path: Path) -> No
 
 
 @_POSIX_ONLY
-def test_posix_guardian_keeps_an_update_whose_app_was_not_rebuilt(
+def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
     tmp_path: Path,
 ) -> None:
     state, calls, path, output = _run_posix_guardian(
