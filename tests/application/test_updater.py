@@ -1,10 +1,12 @@
 import base64
 import json
+import os
 import re
 import subprocess
 import sys
 import time
 import tomllib
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -788,3 +790,79 @@ def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
     for name in ("logged.json", "relaunched.json"):
         received = load_json_value((area / name).read_text(encoding="utf-8"))
         assert received == values, name
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> None:
+    """FCC on Windows is x64, also on Arm64 machines.
+
+    Left to choose, uv ran the gate on a native interpreter there, and some
+    dependencies have no wheels for it: no update could pass the gate.
+    """
+
+    archive = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive, "w") as source:
+        source.writestr("free-claude-code-main/pyproject.toml", "")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "uv.cmd").write_text(
+        '@>>"%~dp0calls.txt" echo %*\n', encoding="ascii", newline="\r\n"
+    )
+    script = Path(updater_module.__file__).with_name("update_guardian.ps1")
+    # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
+    text, patched = re.subn(
+        r"\$FccCommands = @\([^)]*\)",
+        "$FccCommands = @()",
+        script.read_text(encoding="utf-8"),
+    )
+    assert patched == 1
+    guardian = tmp_path / "update_guardian.ps1"
+    guardian.write_text(text, encoding="utf-8-sig")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    progress = tmp_path / "progress.json"
+    python_spec = "cpython-3.14.9-windows-x86_64-none"
+
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(guardian),
+            "-WaitPid",
+            "999999999",
+            "-ArchiveUrl",
+            archive.as_uri(),
+            "-TargetVersion",
+            "5.23.0",
+            "-WorkDir",
+            str(work_dir),
+            "-ProgressFile",
+            str(progress),
+            "-RelaunchB64",
+            updater_module._NO_RELAUNCH_B64,
+            "-PythonSpec",
+            python_spec,
+            "-TestExclude",
+            PYTEST_GATE_EXCLUDE,
+            "-Cwd",
+            str(tmp_path),
+        ],
+        env={**os.environ, "PATH": os.pathsep.join([str(tools), os.environ["PATH"]])},
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    state = load_json_value(progress.read_text(encoding="utf-8"))
+    assert isinstance(state, dict)
+    assert state["stage"] == "done"
+    # cmd writes in the OEM code page: a profile path may not decode as UTF-8.
+    calls = (tools / "calls.txt").read_text(encoding="utf-8", errors="replace")
+    gate, install = calls.splitlines()
+    assert gate.startswith(f"run --python {python_spec} ")
+    assert " pytest " in gate
+    assert install.startswith("tool install ")
+    assert f" --python {python_spec} " in install

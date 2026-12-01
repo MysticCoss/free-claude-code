@@ -187,9 +187,12 @@ try {
     )
     # Run the gate from inside the extracted tree: pytest collects from the
     # working directory, not from --project, so inheriting the server's CWD
-    # could test the wrong tree.
+    # could test the wrong tree. Name the interpreter that the install below
+    # uses: left to choose, uv takes a native one on Arm64 machines, and some
+    # dependencies have no wheels for it.
     $testExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
-        "run", "--project", $srcDir.FullName, "pytest", "-q", "--tb=short", "-k", $TestExclude
+        "run", "--python", $PythonSpec, "--project", $srcDir.FullName,
+        "pytest", "-q", "--tb=short", "-k", $TestExclude
     ) -OutFile (Join-Path $WorkDir "pytest.out") -ErrFile (Join-Path $WorkDir "pytest.err") -TimeoutSeconds $TestTimeoutSeconds -WorkingDirectory $srcDir.FullName
     if ($testExit -ne 0) {
         $reason = if ($testExit -eq -99) { "timed out" } else { "failed (exit $testExit)" }
