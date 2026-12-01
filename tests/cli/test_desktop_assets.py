@@ -127,3 +127,35 @@ def test_desktop_sets_scaling_before_importing_native_tray(
     monkeypatch.setattr(builtins, "__import__", import_module)
     desktop_entrypoint.launch(["--auto-started"] if auto_started else [])
     assert calls == ["scaling", "tray"]
+
+
+def test_macos_refresh_mode_keeps_the_desktop_out(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from free_claude_code.cli import macos_app
+
+    installed: list[bool] = []
+
+    def install(*, desktop_link: bool = True) -> None:
+        installed.append(desktop_link)
+        if len(installed) > 1:
+            raise ValueError("no app")
+
+    monkeypatch.setattr(desktop_entrypoint.sys, "platform", "darwin")
+    monkeypatch.setattr(macos_app, "install", install)
+    desktop_entrypoint.launch(["--refresh-macos-app"])
+    assert installed == [False]
+
+    with pytest.raises(SystemExit) as error:
+        desktop_entrypoint.launch(["--refresh-macos-app"])
+    assert error.value.code == 1
+    assert "no app" in capsys.readouterr().err
+
+
+def test_macos_refresh_mode_is_rejected_on_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(desktop_entrypoint.sys, "platform", "win32")
+    with pytest.raises(SystemExit) as error:
+        desktop_entrypoint.launch(["--refresh-macos-app"])
+    assert error.value.code == 2

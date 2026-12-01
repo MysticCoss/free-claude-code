@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -24,7 +25,7 @@ from free_claude_code.application.updater import (
     UpdateService,
 )
 from free_claude_code.config.settings import Settings
-from free_claude_code.core.json_types import load_json_value
+from free_claude_code.core.json_types import JsonObject, load_json_value
 
 
 class SpawnRecorder:
@@ -916,3 +917,203 @@ def test_win32_guardian_survives_the_module_path_of_powershell_7(
 
     assert " pytest " in gate
     assert install.startswith("tool install ")
+
+
+# What the POSIX guardian calls, next to uv and the program it relaunches.
+_POSIX_GUARDIAN_TOOLS = (
+    "base64",
+    "cat",
+    "curl",
+    "date",
+    "dirname",
+    "find",
+    "gzip",
+    "head",
+    "mkdir",
+    "nohup",
+    "pgrep",
+    "python3",
+    "rm",
+    "sh",
+    "sleep",
+    "unzip",
+)
+
+
+def _executable(path: Path, body: str) -> None:
+    path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+
+
+def _run_posix_guardian(
+    tmp_path: Path,
+    *,
+    uv_directory: str = "system",
+    system: str = "Linux",
+    app: bool = False,
+    app_exit: int = 0,
+) -> tuple[JsonObject, list[str], str, str]:
+    """Run a whole update on a local archive with only stubs around it.
+
+    Returns the final state, every call to uv and to the app installer, the PATH
+    of the relaunched program, and the guardian's own output.
+    """
+
+    bash = shutil.which("bash")
+    if bash is None or shutil.which("curl") is None:
+        pytest.skip("the guardian needs bash and curl")
+    if shutil.which("unzip") is None and shutil.which("python3") is None:
+        pytest.skip("the guardian needs unzip or python3")
+    home = tmp_path / "home of a user"
+    tools = tmp_path / "system"
+    tool_bin = tmp_path / "tool bin"
+    for directory in (home, tools, tool_bin):
+        directory.mkdir()
+    for name in _POSIX_GUARDIAN_TOOLS:
+        found = shutil.which(name)
+        if found is not None:
+            (tools / name).symlink_to(found)
+    _executable(tools / "uname", f"echo {system}\n")
+    calls = tmp_path / "calls.txt"
+    uv = tools / "uv" if uv_directory == "system" else home / uv_directory / "uv"
+    uv.parent.mkdir(parents=True, exist_ok=True)
+    _executable(
+        uv,
+        f"echo \"uv $*\" >>'{calls}'\n"
+        f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n",
+    )
+    _executable(
+        tool_bin / "fcc-desktop",
+        f"echo \"fcc-desktop $*\" >>'{calls}'\necho 'from the app'\nexit {app_exit}\n",
+    )
+    if app:
+        (home / "Applications/Free Claude Code.app").mkdir(parents=True)
+    relaunched = tmp_path / "relaunched.txt"
+    program = tmp_path / "relaunched program"
+    _executable(
+        program,
+        f"printf '%s' \"$PATH\" >'{relaunched}.tmp'\n"
+        f"/bin/mv '{relaunched}.tmp' '{relaunched}'\n",
+    )
+    archive = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive, "w") as source:
+        source.writestr("free-claude-code-main/pyproject.toml", "")
+    script = Path(updater_module.__file__).with_name("update_guardian.sh")
+    # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
+    text, patched = re.subn(
+        r"FCC_COMMANDS=\([^)]*\)",
+        "FCC_COMMANDS=(fcc-no-such-command)",
+        script.read_text(encoding="utf-8"),
+    )
+    assert patched == 1
+    guardian = tmp_path / "update_guardian.sh"
+    guardian.write_text(text, encoding="utf-8", newline="\n")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    progress = tmp_path / "progress.json"
+
+    result = subprocess.run(
+        [
+            bash,
+            str(guardian),
+            "999999999",
+            archive.as_uri(),
+            "5.23.0",
+            str(work_dir),
+            str(progress),
+            base64.b64encode(str(program).encode()).decode("ascii"),
+            "3.14.9",
+            PYTEST_GATE_EXCLUDE,
+            str(tmp_path),
+        ],
+        env={"HOME": str(home), "PATH": str(tools)},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+    deadline = time.monotonic() + 30
+    while not relaunched.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    state = load_json_value(progress.read_text(encoding="utf-8"))
+    assert isinstance(state, dict)
+    made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    path = relaunched.read_text(encoding="utf-8")
+    return state, made, path, result.stdout + result.stderr
+
+
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="bash update guardian")
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("directory", ["system", ".local/bin", ".cargo/bin"])
+def test_posix_guardian_finds_uv_without_a_login_shell(
+    tmp_path: Path, directory: str
+) -> None:
+    """The macOS app, started from Finder, has only the system's own PATH.
+
+    uv is not on it, so no update could start from the app.
+    """
+
+    state, calls, path, output = _run_posix_guardian(tmp_path, uv_directory=directory)
+
+    assert state["stage"] == "done", output
+    assert calls[0].startswith("uv run --project ")
+    assert calls[1].startswith("uv tool install --force ")
+    assert len(calls) == 2
+    # Only the update looks further: FCC comes back with the PATH it had.
+    assert path == str(tmp_path / "system")
+
+
+@_POSIX_ONLY
+def test_posix_guardian_reports_a_missing_uv(tmp_path: Path) -> None:
+    # Homebrew's uv is in one of these; no other HOME can hide it.
+    if any(
+        Path(shared, "uv").exists()
+        for shared in ("/opt/homebrew/bin", "/usr/local/bin")
+    ):
+        pytest.skip("uv is installed for every user here")
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, uv_directory="somewhere else"
+    )
+
+    assert state["stage"] == "error", output
+    assert "uv was not found" in str(state["error"])
+    assert calls == []
+    assert path == str(tmp_path / "system")
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("system", "app", "refreshed"),
+    [("Darwin", True, True), ("Darwin", False, False), ("Linux", True, False)],
+)
+def test_posix_guardian_rebuilds_an_installed_macos_app(
+    tmp_path: Path, system: str, app: bool, refreshed: bool
+) -> None:
+    """The app names the Python it was built with; an update may replace that."""
+
+    state, calls, _path, output = _run_posix_guardian(tmp_path, system=system, app=app)
+
+    assert state["stage"] == "done", output
+    assert (calls[2:] == ["uv tool dir --bin", "fcc-desktop --refresh-macos-app"]) == (
+        refreshed
+    )
+    assert len(calls) == (4 if refreshed else 2)
+    assert "not refreshed" not in output
+
+
+@_POSIX_ONLY
+def test_posix_guardian_keeps_an_update_whose_app_was_not_rebuilt(
+    tmp_path: Path,
+) -> None:
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, system="Darwin", app=True, app_exit=3
+    )
+
+    assert state["stage"] == "done", output
+    assert calls[-1] == "fcc-desktop --refresh-macos-app"
+    assert "the macOS app was not refreshed (exit 3)" in output
+    assert (tmp_path / "work/app.out").read_text(encoding="utf-8") == "from the app\n"
+    assert path

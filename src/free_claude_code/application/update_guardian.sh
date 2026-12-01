@@ -36,6 +36,13 @@ FCC_COMMANDS=(
 
 DONE_TS=""
 
+# The macOS app and service managers start FCC with the system's own PATH only.
+# Look for uv where it usually lives; the relaunched FCC keeps the PATH it had.
+RELAUNCH_PATH="$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+    PATH="$PATH:${XDG_BIN_HOME:-${HOME:-}/.local/bin}:${HOME:-}/.local/bin:${CARGO_HOME:-${HOME:-}/.cargo}/bin:/opt/homebrew/bin:/usr/local/bin"
+fi
+
 epoch() { date +%s; }
 
 write_state() { # stage message error
@@ -69,7 +76,7 @@ EOF
     (
         cd "$CWD" 2>/dev/null || cd "$HOME" || exit 0
         # shellcheck disable=SC2086
-        nohup "$exe" ${rest[@]+"${rest[@]}"} >/dev/null 2>&1 &
+        PATH="$RELAUNCH_PATH" nohup "$exe" ${rest[@]+"${rest[@]}"} >/dev/null 2>&1 &
         disown 2>/dev/null || true
     )
     echo "[guardian] relaunched: $exe"
@@ -79,6 +86,17 @@ fail() {
     write_state "error" "" "$1"
     relaunch
     exit 1
+}
+
+refresh_macos_app() {
+    # The app is bound to the Python it was built with, so the installer rebuilds
+    # it on every update. Without an app there is nothing to keep up to date.
+    local tool_bin
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    [ -d "${HOME:-}/Applications/Free Claude Code.app" ] || return 0
+    tool_bin="$(uv tool dir --bin 2>/dev/null)"
+    "$tool_bin/fcc-desktop" --refresh-macos-app >"$WORK_DIR/app.out" 2>&1 ||
+        echo "[guardian] the macOS app was not refreshed (exit $?); see $WORK_DIR/app.out or rerun the installer"
 }
 
 write_state "scheduled" "Waiting for the FCC server to stop..." ""
@@ -146,6 +164,7 @@ install_exit=$?
 if [ "$install_exit" -ne 0 ]; then
     fail "uv tool install failed (exit $install_exit); the previous version is still installed. See $WORK_DIR/install.err"
 fi
+refresh_macos_app
 
 # Success: drop the big artifacts (extracted tree + archive) but keep the
 # small pytest/install logs for post-mortem until the next apply wipes them.

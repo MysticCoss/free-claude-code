@@ -276,3 +276,31 @@ def test_unrelated_desktop_item_is_preserved(
     item.write_text("unrelated")
     macos_app.install()
     assert item.read_text() == "unrelated"
+
+
+@pytest.mark.usefixtures("symlinks")
+@pytest.mark.parametrize("linked", [False, True])
+def test_refresh_leaves_the_desktop_alone(
+    installer: tuple[Path, Path, list[list[str]]], linked: bool
+) -> None:
+    home, _resources, _calls = installer
+    app = owned_app(home)
+    link = home / "Desktop/Free Claude Code.app"
+    if linked:
+        link.parent.mkdir()
+        link.symlink_to(app, target_is_directory=True)
+    assert macos_app.install(desktop_link=False) == app
+    assert not (app / "old").exists()
+    assert (app / "Contents/Resources/runtime.plist").is_file()
+    assert link.parent.exists() == linked
+    assert not linked or link.resolve() == app.resolve()
+
+
+def test_refresh_preserves_an_unowned_app(
+    installer: tuple[Path, Path, list[list[str]]],
+) -> None:
+    home, _resources, calls = installer
+    (home / "Applications/Free Claude Code.app").mkdir(parents=True)
+    with pytest.raises(ValueError, match="not managed"):
+        macos_app.install(desktop_link=False)
+    assert not calls

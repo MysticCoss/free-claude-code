@@ -67,8 +67,12 @@ def is_owned(app: Path) -> bool:
     return False
 
 
-def install() -> Path:
-    """Sign a complete sibling bundle before replacing an FCC-owned application."""
+def install(*, desktop_link: bool = True) -> Path:
+    """Sign a complete sibling bundle before replacing an FCC-owned application.
+
+    An in-app update passes ``desktop_link=False``: it runs unattended, and macOS
+    asks the user before a background process may write to the Desktop.
+    """
     if sys.platform != "darwin":
         raise ValueError("Application installation is supported only on macOS.")
     home = Path.home()
@@ -136,6 +140,8 @@ def install() -> Path:
             print(
                 f"The previous application is preserved at {backup}.", file=sys.stderr
             )
+    if not desktop_link:
+        return app
     desktop = home / "Desktop/Free Claude Code.app"
     desktop.parent.mkdir(parents=True, exist_ok=True)
     if desktop.is_symlink() and desktop.readlink() == app:
