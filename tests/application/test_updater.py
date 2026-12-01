@@ -926,6 +926,7 @@ _POSIX_GUARDIAN_TOOLS = (
     "curl",
     "date",
     "dirname",
+    "env",
     "find",
     "gzip",
     "head",
@@ -979,7 +980,7 @@ def _run_posix_guardian(
     uv.parent.mkdir(parents=True, exist_ok=True)
     _executable(
         uv,
-        f"echo \"uv $*\" >>'{calls}'\n"
+        f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
         f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n",
     )
     _executable(
@@ -1026,7 +1027,11 @@ def _run_posix_guardian(
             PYTEST_GATE_EXCLUDE,
             str(tmp_path),
         ],
-        env={"HOME": str(home), "PATH": str(tools)},
+        env={
+            "HOME": str(home),
+            "PATH": str(tools),
+            "UV_PYTHON_PREFERENCE": "system",
+        },
         capture_output=True,
         encoding="utf-8",
         timeout=120,
@@ -1058,9 +1063,11 @@ def test_posix_guardian_finds_uv_without_a_login_shell(
     state, calls, path, output = _run_posix_guardian(tmp_path, uv_directory=directory)
 
     assert state["stage"] == "done", output
-    assert calls[0].startswith("uv run --project ")
-    assert calls[1].startswith("uv tool install --force ")
-    assert len(calls) == 2
+    gate, install = calls
+    assert gate.startswith("uv run --project ")
+    assert install.startswith("uv tool install --force ")
+    assert "--managed-python" not in gate + install
+    assert gate.endswith("(preference)") and install.endswith("(preference)")
     # Only the update looks further: FCC comes back with the PATH it had.
     assert path == str(tmp_path / "system")
 
@@ -1097,11 +1104,28 @@ def test_posix_guardian_rebuilds_an_installed_macos_app(
     state, calls, _path, output = _run_posix_guardian(tmp_path, system=system, app=app)
 
     assert state["stage"] == "done", output
-    assert (calls[2:] == ["uv tool dir --bin", "fcc-desktop --refresh-macos-app"]) == (
-        refreshed
-    )
-    assert len(calls) == (4 if refreshed else 2)
-    assert "not refreshed" not in output
+    assert (
+        "fcc-desktop --refresh-macos-app" in calls,
+        len(calls),
+        "not refreshed" in output,
+    ) == (refreshed, 4 if refreshed else 2, False)
+
+
+@_POSIX_ONLY
+def test_posix_guardian_uses_only_managed_pythons_on_macos(tmp_path: Path) -> None:
+    """As the installer does: the app loads the library of such a Python.
+
+    uv refuses --managed-python together with a preference from the environment.
+    """
+
+    state, calls, _path, output = _run_posix_guardian(tmp_path, system="Darwin")
+
+    assert state["stage"] == "done", output
+    gate, install = calls
+    assert gate.startswith("uv run --managed-python --project ")
+    assert install.startswith("uv tool install --force ")
+    assert " --managed-python --python 3.14.9 " in install
+    assert "(preference)" not in gate + install
 
 
 @_POSIX_ONLY

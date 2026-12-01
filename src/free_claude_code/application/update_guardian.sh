@@ -43,6 +43,15 @@ if ! command -v uv >/dev/null 2>&1; then
     PATH="$PATH:${XDG_BIN_HOME:-${HOME:-}/.local/bin}:${HOME:-}/.local/bin:${CARGO_HOME:-${HOME:-}/.cargo}/bin:/opt/homebrew/bin:/usr/local/bin"
 fi
 
+# On macOS the installer uses uv's own Python builds only: the app loads their
+# library, and Homebrew replaces its Python under an installed FCC.
+UV=(uv)
+MANAGED_PYTHON=()
+if [ "$(uname -s)" = "Darwin" ]; then
+    UV=(env -u UV_PYTHON_PREFERENCE uv)
+    MANAGED_PYTHON=(--managed-python)
+fi
+
 epoch() { date +%s; }
 
 write_state() { # stage message error
@@ -89,8 +98,8 @@ fail() {
 }
 
 refresh_macos_app() {
-    # The app is bound to the Python it was built with, so the installer rebuilds
-    # it on every update. Without an app there is nothing to keep up to date.
+    # The app may be bound to the Python it was built with, so the installer
+    # rebuilds it on every update. Without an app there is nothing to rebuild.
     local tool_bin
     [ "$(uname -s)" = "Darwin" ] || return 0
     [ -d "${HOME:-}/Applications/Free Claude Code.app" ] || return 0
@@ -146,10 +155,11 @@ write_state "testing" "Running the update test gate; this can take several minut
 # not from --project, so inheriting the server's CWD could test the wrong tree.
 if command -v timeout >/dev/null 2>&1; then
     ( cd "$src_dir" && exec timeout "$TEST_TIMEOUT" \
-        uv run --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
+        "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
         >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err"
 else
-    ( cd "$src_dir" && exec uv run --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
+    ( cd "$src_dir" && exec \
+        "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
         >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err"
 fi
 test_exit=$?
@@ -158,7 +168,8 @@ if [ "$test_exit" -ne 0 ]; then
 fi
 
 write_state "installing" "Installing free-claude-code from the tested archive..." ""
-uv tool install --force --refresh-package free-claude-code --python "$PYTHON_SPEC" "free-claude-code@${src_dir}" \
+"${UV[@]}" tool install --force --refresh-package free-claude-code \
+    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" "free-claude-code@${src_dir}" \
     >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
 install_exit=$?
 if [ "$install_exit" -ne 0 ]; then

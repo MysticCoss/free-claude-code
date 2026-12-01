@@ -16,15 +16,20 @@ def launch(argv: Sequence[str] | None = None) -> None:
     if len(args) == 2 and args[0] == "--export-icon":
         export_app_icon(Path(args[1]))
         return
-    refresh = args == ("--refresh-macos-app",)
-    if (refresh or args == ("--install-macos-app",)) and sys.platform == "darwin":
+    if args == ("--refresh-macos-app",) and sys.platform == "darwin":
+        from free_claude_code.cli.macos_app_refresh import refresh
+
+        try:
+            refresh()
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            print(f"Could not refresh the macOS app: {error}", file=sys.stderr)
+            raise SystemExit(1) from error
+        return
+    if args == ("--install-macos-app",) and sys.platform == "darwin":
         from free_claude_code.cli.macos_app import install
 
         try:
-            if refresh:
-                install(desktop_link=False)
-            else:
-                install()
+            install()
         except (OSError, ValueError, subprocess.CalledProcessError) as error:
             print(f"Could not install the macOS app: {error}", file=sys.stderr)
             raise SystemExit(1) from error
