@@ -1,8 +1,13 @@
 import base64
 import json
+import os
+import re
+import shutil
 import subprocess
 import sys
 import time
+import tomllib
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 
@@ -20,6 +25,7 @@ from free_claude_code.application.updater import (
     UpdateService,
 )
 from free_claude_code.config.settings import Settings
+from free_claude_code.core.json_types import JsonObject, load_json_value
 
 
 class SpawnRecorder:
@@ -85,7 +91,9 @@ def test_snapshot_defaults_to_idle_when_no_state_exists(
     assert snapshot["branch"] == "main"
 
 
-def test_snapshot_marks_source_checkouts_incapable(monkeypatch, tmp_path: Path) -> None:
+def test_snapshot_marks_source_checkouts_incapable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setattr(updater_module, "package_version", lambda: "0+unknown")
     service = _service(tmp_path, SpawnRecorder())
 
@@ -414,6 +422,24 @@ def test_guardian_scripts_ship_beside_the_updater_module() -> None:
     assert "Remove-Item -LiteralPath $leftover -Recurse -Force" in ps1
 
 
+@pytest.mark.parametrize("script", ["update_guardian.ps1", "update_guardian.sh"])
+def test_guardian_refuses_every_installed_command(script: str) -> None:
+    # A running entry point keeps its executable open, so `uv tool install`
+    # cannot replace it: a command missing here fails the install half-way.
+    pyproject: dict[str, dict[str, dict[str, str]]] = tomllib.loads(
+        (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+    )
+    project = pyproject["project"]
+    commands = {*project["scripts"], *project["gui-scripts"]} - {"_fcc-update-check"}
+    text = Path(updater_module.__file__).with_name(script).read_text(encoding="utf-8")
+
+    listed = set(re.findall(r"(?<![\w-])fcc-[a-z]+(?![\w-])", text))
+
+    assert commands <= listed
+
+
 def test_win32_spawn_flags_hide_window_without_detaching() -> None:
     # DETACHED_PROCESS makes a spawned powershell.exe die silently (no log,
     # no progress.json), so the guardian must hide its window with
@@ -677,3 +703,557 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
     output = result.stdout.decode("utf-8", errors="replace")
     assert "exclude=not a and not b" in output
     assert "cwd=" in output
+
+
+# Loads the guardian's functions without running an update.
+_GUARDIAN_HARNESS = r"""
+param([string]$Guardian, [string]$Case, [string]$Python, [string]$Record, [string]$Area)
+$ErrorActionPreference = "Stop"
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Guardian, [ref]$null, [ref]$null)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($function in $ast.FindAll($isFunction, $false)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+$values = Get-Content -LiteralPath $Case -Raw -Encoding UTF8 | ConvertFrom-Json
+$logged = @($Record, (Join-Path $Area "logged.json")) + $values
+$exit = Invoke-LoggedProcess -FilePath $Python -ProcessArguments $logged `
+    -OutFile (Join-Path $Area "out.txt") -ErrFile (Join-Path $Area "err.txt") -TimeoutSeconds 60
+$Cwd = $Area
+$relaunch = @($Python, $Record, (Join-Path $Area "relaunched.json")) + $values
+$RelaunchB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($relaunch -join "`n"))
+Start-Relaunch
+exit $exit
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
+    """``Start-Process`` joins its argument list with bare spaces.
+
+    Unquoted, the gate's ``-k`` expression reached pytest as file names: it ran
+    nothing, exited 5, and no Windows update could pass the gate.
+    """
+
+    area = tmp_path / "José's 测试 100% dir"
+    area.mkdir()
+    values = [
+        "-k",
+        PYTEST_GATE_EXCLUDE,
+        "free-claude-code@C:/Users/Ana Núñez/.fcc/update/source",
+        "C:\\ends with a backslash\\",
+        'say "hi" \\" twice',
+        "plain",
+        "back\\slash",
+    ]
+    case = area / "case.json"
+    case.write_text(json.dumps(values), encoding="utf-8")
+    record = area / "record argv.py"
+    record.write_text(
+        "import json, os, sys\n"
+        "path = sys.argv[1]\n"
+        "with open(path + '.tmp', 'w', encoding='utf-8') as stream:\n"
+        "    json.dump(sys.argv[2:], stream)\n"
+        "os.replace(path + '.tmp', path)\n",
+        encoding="utf-8",
+    )
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(_GUARDIAN_HARNESS, encoding="ascii")
+
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness),
+            "-Guardian",
+            str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
+            "-Case",
+            str(case),
+            "-Python",
+            # No console window flashes up for the relaunched process.
+            str(Path(sys.executable).with_name("pythonw.exe")),
+            "-Record",
+            str(record),
+            "-Area",
+            str(area),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    relaunched = area / "relaunched.json"
+    deadline = time.monotonic() + 30
+    while not relaunched.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    for name in ("logged.json", "relaunched.json"):
+        received = load_json_value((area / name).read_text(encoding="utf-8"))
+        assert received == values, name
+
+
+_LOGGED_PROCESS_HARNESS = r"""
+param([string]$Guardian, [string]$Python, [string]$Area, [string]$Cases)
+$ErrorActionPreference = "Stop"
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Guardian, [ref]$null, [ref]$null)
+$isFunction = { param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] }
+foreach ($function in $ast.FindAll($isFunction, $false)) {
+    . ([scriptblock]::Create($function.Extent.Text))
+}
+# A busy machine: a short process has ended before anyone looks at it.
+function Start-Process {
+    param(
+        $FilePath, $ArgumentList, $WorkingDirectory, [switch]$NoNewWindow,
+        [switch]$PassThru, $RedirectStandardOutput, $RedirectStandardError
+    )
+    $started = Microsoft.PowerShell.Management\Start-Process @PSBoundParameters
+    Start-Sleep -Milliseconds 500
+    $started
+}
+$list = Get-Content -LiteralPath $Cases -Raw -Encoding UTF8 | ConvertFrom-Json
+foreach ($case in $list) {
+    $exit = Invoke-LoggedProcess -FilePath $Python -ProcessArguments @("-c", $case.code) `
+        -OutFile (Join-Path $Area "$($case.name).out") -ErrFile (Join-Path $Area "$($case.name).err") `
+        -TimeoutSeconds $case.timeout
+    Write-Output "$($case.name)=$exit"
+}
+"""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> None:
+    """``Start-Process`` finds the process again by its number.
+
+    The exit code of one that had ended by then was lost, so on a busy machine a
+    gate that passed at once was red: "pytest failed (exit )".
+    """
+
+    area = tmp_path / "José's 测试 dir"
+    area.mkdir()
+    size = 300_000
+    sources: dict[str, tuple[str, int]] = {
+        "passes": ("", 60),
+        "fails": ("raise SystemExit(7)", 60),
+        "without limit": ("raise SystemExit(5)", 0),
+        "much output": (
+            f"import sys; sys.stdout.write('o' * {size}); sys.stderr.write('e' * {size})",
+            60,
+        ),
+        "too long": ("import time; print('begun', flush=True); time.sleep(20)", 2),
+        "leaves a child": (
+            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
+            "'import time; time.sleep(20)'], stdout=sys.stdout, stderr=sys.stderr); "
+            "print('done', flush=True); raise SystemExit(3)",
+            60,
+        ),
+    }
+    cases = area / "cases.json"
+    cases.write_text(
+        json.dumps(
+            [
+                {"name": name, "code": code, "timeout": timeout}
+                for name, (code, timeout) in sources.items()
+            ]
+        ),
+        encoding="utf-8",
+    )
+    harness = tmp_path / "harness.ps1"
+    harness.write_text(_LOGGED_PROCESS_HARNESS, encoding="ascii")
+
+    begun = time.monotonic()
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(harness),
+            "-Guardian",
+            str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
+            "-Python",
+            sys.executable,
+            "-Area",
+            str(area),
+            "-Cases",
+            str(cases),
+        ],
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert dict(
+        line.split("=") for line in result.stdout.decode("ascii").splitlines()
+    ) == {
+        "passes": "0",
+        "fails": "7",
+        "without limit": "5",
+        "much output": "0",
+        "too long": "-99",
+        "leaves a child": "3",
+    }
+    assert (area / "much output.out").read_bytes() == b"o" * size
+    assert (area / "much output.err").read_bytes() == b"e" * size
+    assert (area / "too long.out").read_bytes().split() == [b"begun"]
+    assert (area / "leaves a child.out").read_bytes().split() == [b"done"]
+    # Nobody waits until the last holder of the output is gone.
+    assert time.monotonic() - begun < 20
+
+
+_GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
+
+
+def _win32_guardian_uv_calls(
+    tmp_path: Path, module_path: str | None = None
+) -> tuple[str, str]:
+    """Run a whole update on a local archive and return what it asks of uv."""
+
+    archive = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive, "w") as source:
+        source.writestr("free-claude-code-main/pyproject.toml", "")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "uv.cmd").write_text(
+        '@>>"%~dp0calls.txt" echo %*\n', encoding="ascii", newline="\r\n"
+    )
+    script = Path(updater_module.__file__).with_name("update_guardian.ps1")
+    # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
+    text, patched = re.subn(
+        r"\$FccCommands = @\([^)]*\)",
+        "$FccCommands = @()",
+        script.read_text(encoding="utf-8"),
+    )
+    assert patched == 1
+    guardian = tmp_path / "update_guardian.ps1"
+    guardian.write_text(text, encoding="utf-8-sig")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    progress = tmp_path / "progress.json"
+    environment = {
+        **os.environ,
+        "PATH": os.pathsep.join([str(tools), os.environ["PATH"]]),
+    }
+    if module_path is not None:
+        environment["PSMODULEPATH"] = module_path
+
+    result = subprocess.run(
+        [
+            "powershell",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(guardian),
+            "-WaitPid",
+            "999999999",
+            "-ArchiveUrl",
+            archive.as_uri(),
+            "-TargetVersion",
+            "5.23.0",
+            "-WorkDir",
+            str(work_dir),
+            "-ProgressFile",
+            str(progress),
+            "-RelaunchB64",
+            updater_module._NO_RELAUNCH_B64,
+            "-PythonSpec",
+            _GUARDIAN_PYTHON,
+            "-TestExclude",
+            PYTEST_GATE_EXCLUDE,
+            "-Cwd",
+            str(tmp_path),
+        ],
+        env=environment,
+        capture_output=True,
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    state = load_json_value(progress.read_text(encoding="utf-8"))
+    assert isinstance(state, dict)
+    assert state["stage"] == "done"
+    # cmd writes in the OEM code page: a profile path may not decode as UTF-8.
+    calls = (tools / "calls.txt").read_text(encoding="utf-8", errors="replace")
+    gate, install = calls.splitlines()
+    return gate, install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> None:
+    """FCC on Windows is x64, also on Arm64 machines.
+
+    Left to choose, uv ran the gate on a native interpreter there, and some
+    dependencies have no wheels for it: no update could pass the gate.
+    """
+
+    gate, install = _win32_guardian_uv_calls(tmp_path)
+
+    assert gate.startswith(f"run --python {_GUARDIAN_PYTHON} ")
+    assert " pytest " in gate
+    assert install.startswith("tool install ")
+    assert f" --python {_GUARDIAN_PYTHON} " in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_survives_the_module_path_of_powershell_7(
+    tmp_path: Path,
+) -> None:
+    """FCC started from PowerShell 7 hands its module path to the guardian.
+
+    Windows PowerShell then loaded the Expand-Archive of PowerShell 7, which
+    needs a newer .NET: no update could be unpacked.
+    """
+
+    modules = tmp_path / "PowerShell 7 modules"
+    archive_module = modules / "Microsoft.PowerShell.Archive"
+    archive_module.mkdir(parents=True)
+    (archive_module / "Microsoft.PowerShell.Archive.psd1").write_text(
+        "@{ RootModule = 'Microsoft.PowerShell.Archive.psm1'; ModuleVersion = '1.2.5';"
+        " FunctionsToExport = 'Expand-Archive' }\n",
+        encoding="ascii",
+    )
+    (archive_module / "Microsoft.PowerShell.Archive.psm1").write_text(
+        "function Expand-Archive { throw 'This module needs a newer .NET.' }\n",
+        encoding="ascii",
+    )
+
+    gate, install = _win32_guardian_uv_calls(
+        tmp_path,
+        module_path=os.pathsep.join([str(modules), os.environ.get("PSMODULEPATH", "")]),
+    )
+
+    assert " pytest " in gate
+    assert install.startswith("tool install ")
+
+
+# What the POSIX guardian calls, next to uv and the program it relaunches.
+_POSIX_GUARDIAN_TOOLS = (
+    "base64",
+    "cat",
+    "curl",
+    "date",
+    "dirname",
+    "env",
+    "find",
+    "gzip",
+    "head",
+    "mkdir",
+    "nohup",
+    "pgrep",
+    "python3",
+    "rm",
+    "sh",
+    "sleep",
+    "unzip",
+)
+
+
+def _executable(path: Path, body: str) -> None:
+    path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
+    path.chmod(0o755)
+
+
+def _run_posix_guardian(
+    tmp_path: Path,
+    *,
+    uv_directory: str = "system",
+    system: str = "Linux",
+    app: bool = False,
+    app_exit: int = 0,
+) -> tuple[JsonObject, list[str], str, str]:
+    """Run a whole update on a local archive with only stubs around it.
+
+    Returns the final state, every call to uv and to the app installer, the PATH
+    of the relaunched program, and the guardian's own output.
+    """
+
+    bash = shutil.which("bash")
+    if bash is None or shutil.which("curl") is None:
+        pytest.skip("the guardian needs bash and curl")
+    if shutil.which("unzip") is None and shutil.which("python3") is None:
+        pytest.skip("the guardian needs unzip or python3")
+    home = tmp_path / "home of a user"
+    tools = tmp_path / "system"
+    tool_bin = tmp_path / "tool bin"
+    for directory in (home, tools, tool_bin):
+        directory.mkdir()
+    for name in _POSIX_GUARDIAN_TOOLS:
+        found = shutil.which(name)
+        if found is not None:
+            (tools / name).symlink_to(found)
+    _executable(tools / "uname", f"echo {system}\n")
+    calls = tmp_path / "calls.txt"
+    uv = tools / "uv" if uv_directory == "system" else home / uv_directory / "uv"
+    uv.parent.mkdir(parents=True, exist_ok=True)
+    _executable(
+        uv,
+        f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
+        f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
+        f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n",
+    )
+    _executable(
+        tool_bin / "fcc-desktop",
+        f"echo \"fcc-desktop $*\" >>'{calls}'\necho 'from the app'\nexit {app_exit}\n",
+    )
+    if app:
+        (home / "Applications/Free Claude Code.app").mkdir(parents=True)
+    relaunched = tmp_path / "relaunched.txt"
+    program = tmp_path / "relaunched program"
+    _executable(
+        program,
+        f"printf '%s' \"$PATH\" >'{relaunched}.tmp'\n"
+        f"/bin/mv '{relaunched}.tmp' '{relaunched}'\n",
+    )
+    archive = tmp_path / "archive.zip"
+    with zipfile.ZipFile(archive, "w") as source:
+        source.writestr("free-claude-code-main/pyproject.toml", "")
+    script = Path(updater_module.__file__).with_name("update_guardian.sh")
+    # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
+    text, patched = re.subn(
+        r"FCC_COMMANDS=\([^)]*\)",
+        "FCC_COMMANDS=(fcc-no-such-command)",
+        script.read_text(encoding="utf-8"),
+    )
+    assert patched == 1
+    guardian = tmp_path / "update_guardian.sh"
+    guardian.write_text(text, encoding="utf-8", newline="\n")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    progress = tmp_path / "progress.json"
+
+    result = subprocess.run(
+        [
+            bash,
+            str(guardian),
+            "999999999",
+            archive.as_uri(),
+            "5.23.0",
+            str(work_dir),
+            str(progress),
+            base64.b64encode(str(program).encode()).decode("ascii"),
+            "3.14.9",
+            PYTEST_GATE_EXCLUDE,
+            str(tmp_path),
+        ],
+        env={
+            "HOME": str(home),
+            "PATH": str(tools),
+            "UV_PYTHON_PREFERENCE": "system",
+        },
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+    deadline = time.monotonic() + 30
+    while not relaunched.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    state = load_json_value(progress.read_text(encoding="utf-8"))
+    assert isinstance(state, dict)
+    made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    path = relaunched.read_text(encoding="utf-8")
+    return state, made, path, result.stdout + result.stderr
+
+
+_POSIX_ONLY = pytest.mark.skipif(sys.platform == "win32", reason="bash update guardian")
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("directory", ["system", ".local/bin", ".cargo/bin"])
+def test_posix_guardian_finds_uv_without_a_login_shell(
+    tmp_path: Path, directory: str
+) -> None:
+    """The macOS app, started from Finder, has only the system's own PATH.
+
+    uv is not on it, so no update could start from the app.
+    """
+
+    state, calls, path, output = _run_posix_guardian(tmp_path, uv_directory=directory)
+
+    assert state["stage"] == "done", output
+    gate, install = calls
+    assert gate.startswith("uv run --project ")
+    assert install.startswith("uv tool install --force ")
+    assert "--managed-python" not in gate + install
+    assert gate.endswith("(preference)") and install.endswith("(preference)")
+    # Only the update looks further, and only where uv is: whatever else is
+    # installed there would join the gate. FCC comes back with the PATH it had.
+    assert path == str(tmp_path / "system")
+    searched = (tmp_path / "path of uv.txt").read_text(encoding="utf-8")
+    added = (
+        "" if directory == "system" else f":{tmp_path / 'home of a user'}/{directory}"
+    )
+    assert searched == path + added
+
+
+@_POSIX_ONLY
+def test_posix_guardian_reports_a_missing_uv(tmp_path: Path) -> None:
+    # Homebrew's uv is in one of these; no other HOME can hide it.
+    if any(
+        Path(shared, "uv").exists()
+        for shared in ("/opt/homebrew/bin", "/usr/local/bin")
+    ):
+        pytest.skip("uv is installed for every user here")
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, uv_directory="somewhere else"
+    )
+
+    assert state["stage"] == "error", output
+    assert "uv was not found" in str(state["error"])
+    assert calls == []
+    assert path == str(tmp_path / "system")
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("system", "app", "refreshed"),
+    [("Darwin", True, True), ("Darwin", False, False), ("Linux", True, False)],
+)
+def test_posix_guardian_repairs_an_installed_macos_app(
+    tmp_path: Path, system: str, app: bool, refreshed: bool
+) -> None:
+    """The app may be bound to a Python that the update has replaced."""
+
+    state, calls, _path, output = _run_posix_guardian(tmp_path, system=system, app=app)
+
+    assert state["stage"] == "done", output
+    assert (
+        "fcc-desktop --refresh-macos-app" in calls,
+        len(calls),
+        "not refreshed" in output,
+    ) == (refreshed, 4 if refreshed else 2, False)
+
+
+@_POSIX_ONLY
+def test_posix_guardian_uses_only_managed_pythons_on_macos(tmp_path: Path) -> None:
+    """As the installer does: the app loads the library of such a Python.
+
+    uv refuses --managed-python together with a preference from the environment.
+    """
+
+    state, calls, _path, output = _run_posix_guardian(tmp_path, system="Darwin")
+
+    assert state["stage"] == "done", output
+    gate, install = calls
+    assert gate.startswith("uv run --managed-python --project ")
+    assert install.startswith("uv tool install --force ")
+    assert " --managed-python --python 3.14.9 " in install
+    assert "(preference)" not in gate + install
+
+
+@_POSIX_ONLY
+def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
+    tmp_path: Path,
+) -> None:
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, system="Darwin", app=True, app_exit=3
+    )
+
+    assert state["stage"] == "done", output
+    assert calls[-1] == "fcc-desktop --refresh-macos-app"
+    assert "the macOS app was not refreshed (exit 3)" in output
+    assert (tmp_path / "work/app.out").read_text(encoding="utf-8") == "from the app\n"
+    assert path

@@ -26,14 +26,36 @@ CWD="$9"
 TEST_TIMEOUT="${10:-3600}"
 WAIT_PID_TIMEOUT="${11:-120}"
 
-# Mirrors scripts/install.ps1 $FccCommands (retired entry points included).
+# Mirrors scripts/install.ps1 $FccCommands (retired entry points included),
+# except fcc-update: the command-line updater runs this guardian itself.
 FCC_COMMANDS=(
     fcc-desktop fcc-server fcc-claude fcc-codex fcc-pi fcc-opencode
-    fcc-cline fcc-hermes fcc-dsh fcc-grok fcc-muse fcc-aider fcc-init
-    free-claude-code
+    fcc-cline fcc-hermes fcc-dsh fcc-grok fcc-muse fcc-aider fcc-agy
+    fcc-doctor fcc-init free-claude-code
 )
 
 DONE_TS=""
+
+# The macOS app and service managers start FCC with the system's own PATH only.
+# Look for uv where it usually lives; the relaunched FCC keeps the PATH it had.
+RELAUNCH_PATH="$PATH"
+if ! command -v uv >/dev/null 2>&1; then
+    for directory in "${XDG_BIN_HOME:-}" "${HOME:-}/.local/bin" "${CARGO_HOME:-${HOME:-}/.cargo}/bin" /opt/homebrew/bin /usr/local/bin; do
+        if [ -x "$directory/uv" ]; then
+            PATH="$PATH:$directory"
+            break
+        fi
+    done
+fi
+
+# On macOS the installer uses uv's own Python builds only: the app loads their
+# library, and Homebrew replaces its Python under an installed FCC.
+UV=(uv)
+MANAGED_PYTHON=()
+if [ "$(uname -s)" = "Darwin" ]; then
+    UV=(env -u UV_PYTHON_PREFERENCE uv)
+    MANAGED_PYTHON=(--managed-python)
+fi
 
 epoch() { date +%s; }
 
@@ -68,7 +90,7 @@ EOF
     (
         cd "$CWD" 2>/dev/null || cd "$HOME" || exit 0
         # shellcheck disable=SC2086
-        nohup "$exe" ${rest[@]+"${rest[@]}"} >/dev/null 2>&1 &
+        PATH="$RELAUNCH_PATH" nohup "$exe" ${rest[@]+"${rest[@]}"} >/dev/null 2>&1 &
         disown 2>/dev/null || true
     )
     echo "[guardian] relaunched: $exe"
@@ -78,6 +100,17 @@ fail() {
     write_state "error" "" "$1"
     relaunch
     exit 1
+}
+
+refresh_macos_app() {
+    # The app may be bound to a Python that this update has taken away from it.
+    # Without an app there is nothing to repair.
+    local tool_bin
+    [ "$(uname -s)" = "Darwin" ] || return 0
+    [ -d "${HOME:-}/Applications/Free Claude Code.app" ] || return 0
+    tool_bin="$(uv tool dir --bin 2>/dev/null)"
+    "$tool_bin/fcc-desktop" --refresh-macos-app >"$WORK_DIR/app.out" 2>&1 ||
+        echo "[guardian] the macOS app was not refreshed (exit $?); see $WORK_DIR/app.out or rerun the installer"
 }
 
 write_state "scheduled" "Waiting for the FCC server to stop..." ""
@@ -127,10 +160,11 @@ write_state "testing" "Running the update test gate; this can take several minut
 # not from --project, so inheriting the server's CWD could test the wrong tree.
 if command -v timeout >/dev/null 2>&1; then
     ( cd "$src_dir" && exec timeout "$TEST_TIMEOUT" \
-        uv run --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
+        "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
         >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err"
 else
-    ( cd "$src_dir" && exec uv run --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
+    ( cd "$src_dir" && exec \
+        "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
         >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err"
 fi
 test_exit=$?
@@ -139,12 +173,14 @@ if [ "$test_exit" -ne 0 ]; then
 fi
 
 write_state "installing" "Installing free-claude-code from the tested archive..." ""
-uv tool install --force --refresh-package free-claude-code --python "$PYTHON_SPEC" "free-claude-code@${src_dir}" \
+"${UV[@]}" tool install --force --refresh-package free-claude-code \
+    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" "free-claude-code@${src_dir}" \
     >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
 install_exit=$?
 if [ "$install_exit" -ne 0 ]; then
     fail "uv tool install failed (exit $install_exit); the previous version is still installed. See $WORK_DIR/install.err"
 fi
+refresh_macos_app
 
 # Success: drop the big artifacts (extracted tree + archive) but keep the
 # small pytest/install logs for post-mortem until the next apply wipes them.

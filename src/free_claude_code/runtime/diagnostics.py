@@ -1,13 +1,14 @@
 """Shareable local diagnostics, without starting or changing FCC."""
 
 import importlib
-import json
 import platform
 import re
 import shutil
 import subprocess
 from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 from free_claude_code.config.loader import ManagedConfigStore
 from free_claude_code.config.paths import (
@@ -17,6 +18,7 @@ from free_claude_code.config.paths import (
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG, ProviderAuthKind
 from free_claude_code.config.server_urls import local_proxy_root_url
 from free_claude_code.config.settings import Settings
+from free_claude_code.core.json_types import JsonObject, JsonValue, load_json_value
 from free_claude_code.core.version import package_version
 from free_claude_code.harnesses import (
     claude_desktop_integration,
@@ -28,7 +30,10 @@ from free_claude_code.harnesses import (
 from free_claude_code.providers.github_copilot.auth import CopilotAuthManager
 from free_claude_code.providers.openai_codex.auth import saved_connection_state
 from free_claude_code.providers.runtime.config import has_provider_configuration
-from free_claude_code.providers.runtime.discovery import referenced_provider_ids
+from free_claude_code.providers.runtime.discovery import (
+    referenced_provider_ids,
+    safe_discovery_failure_message,
+)
 
 RUNTIME_FIELDS = (
     "host",
@@ -38,15 +43,10 @@ RUNTIME_FIELDS = (
     "provider_rate_limit",
     "provider_rate_window",
     "provider_max_concurrency",
-    "provider_progress_timeout",
+    "provider_max_attempts",
     "http_read_timeout",
     "http_write_timeout",
     "http_connect_timeout",
-    "fast_prefix_detection",
-    "enable_network_probe_mock",
-    "enable_title_generation_skip",
-    "enable_suggestion_mode_skip",
-    "enable_filepath_extraction_mock",
     "log_level",
     "log_raw_api_payloads",
     "log_raw_sse_events",
@@ -92,20 +92,6 @@ WEB_FIELDS = (
     "web_fetch_allowed_schemes",
     "web_fetch_allow_private_networks",
 )
-NIM_FIELDS = (
-    "temperature",
-    "top_p",
-    "top_k",
-    "max_tokens",
-    "presence_penalty",
-    "frequency_penalty",
-    "min_p",
-    "repetition_penalty",
-    "seed",
-    "parallel_tool_calls",
-    "ignore_eos",
-    "min_tokens",
-)
 EXCLUDED_FIELDS = {
     "proxy_auth_token",
     "telegram_bot_token",
@@ -145,7 +131,7 @@ def classified_settings() -> set[str]:
         set(RUNTIME_FIELDS + ROUTING_FIELDS + REASONING_FIELDS + WEB_FIELDS)
         | EXCLUDED_FIELDS
         | URL_FIELDS
-        | {"nim", "vertex_location", "custom_providers"}
+        | {"vertex_location", "custom_providers"}
     )
 
 
@@ -171,13 +157,13 @@ def _url_summary(value: str | None) -> dict[str, Any]:
 
 def settings_report(settings: Settings, accounts: dict[str, str]) -> dict[str, Any]:
     referenced = referenced_provider_ids(settings)
-    providers = {}
+    providers: dict[str, JsonObject] = {}
     for name, descriptor in sorted(PROVIDER_CATALOG.items()):
         account = accounts.get(name, "unavailable")
         configured = has_provider_configuration(descriptor, settings)
         if descriptor.auth_kind is ProviderAuthKind.CONNECTED_ACCOUNT:
             configured = account == "connected" if account != "unavailable" else None
-        row = {"configured": configured, "referenced": name in referenced}
+        row: JsonObject = {"configured": configured, "referenced": name in referenced}
         if descriptor.auth_kind is ProviderAuthKind.CONNECTED_ACCOUNT:
             row["saved_connection"] = account or "unavailable"
         for key, attr in (
@@ -185,7 +171,8 @@ def settings_report(settings: Settings, accounts: dict[str, str]) -> dict[str, A
             ("proxy", descriptor.proxy_attr),
         ):
             if attr:
-                row[key] = _url_summary(getattr(settings, attr))
+                value: object = getattr(settings, attr)
+                row[key] = _url_summary(value if isinstance(value, str) else None)
         if name == "vertex":
             row["location"] = settings.vertex_location
         providers[name] = row
@@ -203,7 +190,6 @@ def settings_report(settings: Settings, accounts: dict[str, str]) -> dict[str, A
         }
     runtime = {name: getattr(settings, name) for name in RUNTIME_FIELDS}
     runtime["telegram_proxy"] = _url_summary(settings.telegram_proxy_url)
-    runtime["nim"] = {name: getattr(settings.nim, name) for name in NIM_FIELDS}
     return {
         "providers": providers,
         "runtime": runtime,
@@ -213,7 +199,7 @@ def settings_report(settings: Settings, accounts: dict[str, str]) -> dict[str, A
     }
 
 
-def integration_report(settings: Settings) -> dict[str, Any]:
+def integration_report(settings: Settings) -> dict[str, JsonObject]:
     url, token = local_proxy_root_url(settings), settings.proxy_auth_token
     readers = {
         "vscode-chat": lambda: vscode_chat_integration.status(
@@ -237,7 +223,7 @@ def integration_report(settings: Settings) -> dict[str, Any]:
             jetbrains_acp_integration.config_path(), url, token
         ),
     }
-    result: dict[str, Any] = {}
+    result: dict[str, JsonObject] = {}
     for name, read in readers.items():
         try:
             status = read()
@@ -251,7 +237,11 @@ def integration_report(settings: Settings) -> dict[str, Any]:
 
 def probe_harness(binary: str, args: tuple[str, ...]) -> dict[str, Any]:
     path = shutil.which(binary)
-    result = {"installed": path is not None, "version": None, "status": "not_installed"}
+    result: JsonObject = {
+        "installed": path is not None,
+        "version": None,
+        "status": "not_installed",
+    }
     if path is None:
         return result
     try:
@@ -270,7 +260,7 @@ def probe_harness(binary: str, args: tuple[str, ...]) -> dict[str, Any]:
             return result
         output = probe.stdout.strip()
         if binary == "grok":
-            payload = json.loads(output)
+            payload = load_json_value(output)
             output = (
                 payload.get("currentVersion", "") if isinstance(payload, dict) else ""
             )
@@ -290,8 +280,13 @@ def probe_harness(binary: str, args: tuple[str, ...]) -> dict[str, Any]:
 
 def harness_report() -> dict[str, Any]:
     result = {}
+    from free_claude_code.cli.launchers.runner import HarnessSpec
+
     for name in HARNESS_NAMES:
-        spec = importlib.import_module(f"free_claude_code.cli.launchers.{name}").SPEC
+        module = importlib.import_module(f"free_claude_code.cli.launchers.{name}")
+        spec: object = getattr(module, "SPEC", None)
+        if not isinstance(spec, HarnessSpec):
+            raise TypeError(f"Invalid harness specification for {name}")
         args = (
             tuple(spec.compatibility_check.args)
             if spec.compatibility_check
@@ -301,8 +296,53 @@ def harness_report() -> dict[str, Any]:
     return result
 
 
+def model_discovery_report(settings: Settings) -> dict[str, Any]:
+    """Read a safe snapshot from an existing local server without refreshing it."""
+    unavailable = {"status": "unavailable", "source": "running_server"}
+    try:
+        url = local_proxy_root_url(settings)
+        if urlsplit(url).hostname not in {"127.0.0.1", "localhost", "::1"}:
+            return unavailable
+        response = httpx.get(
+            f"{url}/admin/api/status",
+            timeout=2.0,
+            trust_env=False,
+            follow_redirects=False,
+        )
+        response.raise_for_status()
+        payload: JsonValue = response.json()
+    except httpx.HTTPError, httpx.InvalidURL, ValueError:
+        return unavailable
+    if not isinstance(payload, dict) or payload.get("status") != "running":
+        return unavailable
+    startup = payload.get("startup")
+    if not isinstance(startup, dict):
+        return unavailable
+    states, errors = startup.get("providers"), startup.get("provider_errors")
+    if not isinstance(states, dict) or not isinstance(errors, dict):
+        return unavailable
+    providers = {}
+    for provider_id, state in states.items():
+        if provider_id not in PROVIDER_CATALOG and not re.fullmatch(
+            r"custom_[a-f0-9]{32}", provider_id
+        ):
+            continue
+        if state not in ("starting", "ready", "failed", "unavailable"):
+            continue
+        row = {"state": state}
+        if state == "failed":
+            row["message"] = safe_discovery_failure_message(errors.get(provider_id))
+        providers[provider_id] = row
+    return {"status": "available", "source": "running_server", "providers": providers}
+
+
 def collect_report() -> dict[str, Any]:
-    report = {
+    configuration = {
+        "source": "saved_config_with_process_overrides",
+        "status": "available",
+    }
+    errors: list[dict[str, str]] = []
+    report: JsonObject = {
         "version": package_version(),
         "system": {
             "os": platform.system(),
@@ -311,10 +351,7 @@ def collect_report() -> dict[str, Any]:
             "python_version": platform.python_version(),
             "python_implementation": platform.python_implementation(),
         },
-        "configuration": {
-            "source": "saved_config_with_process_overrides",
-            "status": "available",
-        },
+        "configuration": configuration,
         "providers": None,
         "runtime": None,
         "model_routing": None,
@@ -322,7 +359,8 @@ def collect_report() -> dict[str, Any]:
         "web_tools": None,
         "integrations": None,
         "harnesses": {},
-        "errors": [],
+        "model_discovery": {"status": "unavailable", "source": "running_server"},
+        "errors": errors,
     }
     store = ManagedConfigStore()
     try:
@@ -330,11 +368,11 @@ def collect_report() -> dict[str, Any]:
             raise FileNotFoundError
         settings = store.read().settings
     except FileNotFoundError:
-        report["configuration"]["status"] = "missing"
+        configuration["status"] = "missing"
     except ValueError:
-        report["configuration"]["status"] = "invalid"
+        configuration["status"] = "invalid"
     except OSError:
-        report["configuration"]["status"] = "unavailable"
+        configuration["status"] = "unavailable"
     else:
         accounts = {"openai": saved_connection_state()}
         copilot = CopilotAuthManager().status().state.value
@@ -342,20 +380,18 @@ def collect_report() -> dict[str, Any]:
             copilot if copilot in {"connected", "disconnected"} else "unavailable"
         )
         report.update(settings_report(settings, accounts))
-        report["integrations"] = integration_report(settings)
+        report["model_discovery"] = model_discovery_report(settings)
+        integrations = integration_report(settings)
+        report["integrations"] = integrations
         for name, state in accounts.items():
             if state not in {"connected", "disconnected"}:
-                report["errors"].append(
-                    {"section": f"providers.{name}", "code": "unavailable"}
-                )
-        for name, status in report["integrations"].items():
+                errors.append({"section": f"providers.{name}", "code": "unavailable"})
+        for name, status in integrations.items():
             if status["status"] != "available":
-                report["errors"].append(
+                errors.append(
                     {"section": f"integrations.{name}", "code": "unavailable"}
                 )
-    if report["configuration"]["status"] != "available":
-        report["errors"].append(
-            {"section": "configuration", "code": report["configuration"]["status"]}
-        )
+    if configuration["status"] != "available":
+        errors.append({"section": "configuration", "code": configuration["status"]})
     report["harnesses"] = harness_report()
     return report

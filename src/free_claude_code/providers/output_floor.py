@@ -18,6 +18,13 @@ from typing import Any
 
 import openai
 
+from free_claude_code.core.json_types import JsonObject, JsonValue
+from free_claude_code.providers.request_correction import (
+    CorrectionStep,
+    Proposal,
+    Rejection,
+)
+
 # Body keys that carry the output-token budget across OpenAI-compatible policies.
 _OUTPUT_TOKEN_FIELDS = ("max_output_tokens", "max_completion_tokens", "max_tokens")
 _STRUCTURED_TEXT_FIELDS = ("message", "detail", "error")
@@ -67,10 +74,10 @@ def _normalized_output_field(value: object) -> str | None:
     return field if field in _OUTPUT_TOKEN_FIELDS else None
 
 
-def _structured_error_texts(body: dict[str, Any] | list[Any]) -> tuple[str, ...]:
+def _structured_error_texts(body: JsonObject | list[JsonValue]) -> tuple[str, ...]:
     """Extract messages without discarding their structured parameter scope."""
     texts: list[str] = []
-    pending: list[dict[str, Any] | list[Any]] = [body]
+    pending: list[JsonObject | list[JsonValue]] = [body]
     while pending:
         value = pending.pop()
         if isinstance(value, list):
@@ -157,3 +164,21 @@ def raise_output_tokens(body: dict[str, Any], floor: int) -> dict[str, Any] | No
                 raised = dict(body)
             raised[field] = floor
     return raised
+
+
+def correct_output_floor(rejection: Rejection) -> Proposal | None:
+    """Raise the rejected body's output tokens to the minimum the rejection names."""
+    floor = parse_output_token_floor(rejection.error)
+    if floor is None:
+        return None
+    raised = raise_output_tokens(rejection.body, floor)
+    if raised is None:
+        return None
+    return Proposal(
+        raised,
+        f"raised output tokens to {floor} after an upstream minimum rejection",
+    )
+
+
+# Shared by the Chat and Responses transports; corrects at most once per request.
+OUTPUT_FLOOR_STEP = CorrectionStep("output_floor", correct_output_floor)

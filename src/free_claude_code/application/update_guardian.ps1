@@ -26,11 +26,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Mirrors scripts/install.ps1 $FccCommands (retired entry points included).
+# Mirrors scripts/install.ps1 $FccCommands (retired entry points included),
+# except fcc-update: the command-line updater runs this guardian itself.
 $FccCommands = @(
     "fcc-desktop", "fcc-server", "fcc-claude", "fcc-codex", "fcc-pi",
     "fcc-opencode", "fcc-cline", "fcc-hermes", "fcc-dsh", "fcc-grok",
-    "fcc-muse", "fcc-aider", "fcc-init", "free-claude-code"
+    "fcc-muse", "fcc-aider", "fcc-agy", "fcc-doctor", "fcc-init",
+    "free-claude-code"
 )
 
 $script:ProgressState = @{ target_version = $TargetVersion }
@@ -57,6 +59,16 @@ function Update-ProgressFile {
     Write-Output ("[guardian] {0}: {1} {2}" -f $Stage, $Message, $Failure)
 }
 
+function ConvertTo-NativeArgument {
+    # A command line is one string, so a value holding a space (the pytest -k
+    # expression, a profile path) must carry its own quotes.
+    param([string]$Value)
+    if ($Value -and $Value -notmatch '[\s"]') { return $Value }
+    # Backslashes are literal unless a quote follows; then each one is doubled.
+    $escaped = $Value -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1'
+    return '"' + $escaped + '"'
+}
+
 function Start-Relaunch {
     try {
         $text = [System.Text.Encoding]::UTF8.GetString(
@@ -66,7 +78,9 @@ function Start-Relaunch {
         $exe = $argv[0]
         if (-not $exe) { return }
         $rest = @()
-        if ($argv.Count -gt 1) { $rest = @($argv[1..($argv.Count - 1)]) }
+        if ($argv.Count -gt 1) {
+            $rest = @($argv[1..($argv.Count - 1)] | ForEach-Object { ConvertTo-NativeArgument $_ })
+        }
         if ($rest.Count -gt 0) {
             Start-Process -FilePath $exe -ArgumentList $rest -WorkingDirectory $Cwd |
                 Out-Null
@@ -88,29 +102,37 @@ function Invoke-LoggedProcess {
         [int]$TimeoutSeconds = 0,
         [string]$WorkingDirectory = ""
     )
-    $startParams = @{
-        FilePath             = $FilePath
-        ArgumentList         = $ProcessArguments
-        WorkingDirectory     = $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
-        NoNewWindow          = $true
-        PassThru             = $true
-        RedirectStandardOutput = $OutFile
-        RedirectStandardError  = $ErrFile
-    }
-    $proc = Start-Process @startParams
-    $null = $proc.Handle
-    if ($TimeoutSeconds -gt 0) {
+    # Not Start-Process: it finds the process again by its number, and the exit
+    # code of one that has ended by then is lost.
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $FilePath
+    $info.Arguments = @($ProcessArguments | ForEach-Object { ConvertTo-NativeArgument $_ }) -join " "
+    $info.WorkingDirectory = $(if ($WorkingDirectory) { $WorkingDirectory } else { (Get-Location).Path })
+    $info.UseShellExecute = $false
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $logs = @($OutFile, $ErrFile | ForEach-Object {
+        New-Object System.IO.FileStream($_, [IO.FileMode]::Create, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite, 1)
+    })
+    try {
+        $proc = [System.Diagnostics.Process]::Start($info)
+        $copies = [System.Threading.Tasks.Task[]]@(
+            $proc.StandardOutput.BaseStream.CopyToAsync($logs[0]),
+            $proc.StandardError.BaseStream.CopyToAsync($logs[1])
+        )
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
         while (-not $proc.WaitForExit(1000)) {
-            if ((Get-Date) -gt $deadline) {
+            if ($TimeoutSeconds -gt 0 -and (Get-Date) -gt $deadline) {
                 try { $proc.Kill() } catch { }
                 return -99
             }
         }
-    } else {
-        $proc.WaitForExit()
+        # Something the process left behind may hold its output open for good.
+        try { $null = [System.Threading.Tasks.Task]::WaitAll($copies, 5000) } catch { }
+        return $proc.ExitCode
+    } finally {
+        foreach ($log in $logs) { $log.Dispose() }
     }
-    return $proc.ExitCode
 }
 
 try {
@@ -162,7 +184,10 @@ try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     } catch { }
     Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $zipPath
-    Expand-Archive -LiteralPath $zipPath -DestinationPath $extractRoot
+    # Not Expand-Archive: FCC started from PowerShell 7 hands down its module
+    # path, and the Expand-Archive found there fails in Windows PowerShell.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractRoot)
     $srcDir = Get-ChildItem -LiteralPath $extractRoot -Directory | Select-Object -First 1
     if (-not $srcDir) {
         throw "The update archive did not contain a source directory."
@@ -173,9 +198,12 @@ try {
     )
     # Run the gate from inside the extracted tree: pytest collects from the
     # working directory, not from --project, so inheriting the server's CWD
-    # could test the wrong tree.
+    # could test the wrong tree. Name the interpreter that the install below
+    # uses: left to choose, uv takes a native one on Arm64 machines, and some
+    # dependencies have no wheels for it.
     $testExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
-        "run", "--project", $srcDir.FullName, "pytest", "-q", "--tb=short", "-k", $TestExclude
+        "run", "--python", $PythonSpec, "--project", $srcDir.FullName,
+        "pytest", "-q", "--tb=short", "-k", $TestExclude
     ) -OutFile (Join-Path $WorkDir "pytest.out") -ErrFile (Join-Path $WorkDir "pytest.err") -TimeoutSeconds $TestTimeoutSeconds -WorkingDirectory $srcDir.FullName
     if ($testExit -ne 0) {
         $reason = if ($testExit -eq -99) { "timed out" } else { "failed (exit $testExit)" }

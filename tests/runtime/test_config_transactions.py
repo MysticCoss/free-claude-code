@@ -1,11 +1,13 @@
 import asyncio
 import threading
+from collections.abc import Mapping
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from free_claude_code.application.errors import ApplicationUnavailableError
-from free_claude_code.config.loader import ManagedConfigStore
+from free_claude_code.config.loader import ManagedConfigSnapshot, ManagedConfigStore
 from free_claude_code.harnesses import claude_integration
 from free_claude_code.runtime.application import ApplicationRuntime
 from free_claude_code.runtime.configuration import ConfigurationService
@@ -16,8 +18,8 @@ from tests.runtime.test_application_runtime import TrackingFactory, _prepared, _
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cancel_writer", [False, True])
 async def test_integration_write_finishes_before_configuration_publication(
-    tmp_path, monkeypatch, cancel_writer
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel_writer: bool
+) -> None:
     factory = TrackingFactory()
     manager = ProviderRuntimeManager(
         _settings("nvidia_nim/old"), runtime_factory=factory
@@ -31,10 +33,12 @@ async def test_integration_write_finishes_before_configuration_publication(
     apply_started = asyncio.Event()
     configure = claude_integration.configure
 
-    def held(*args, **kwargs):
+    def held(
+        path: Path, proxy_root_url: str, auth_token: str, connected: bool | None = None
+    ):
         entered.set()
         assert release.wait(5)
-        return configure(*args, **kwargs)
+        return configure(path, proxy_root_url, auth_token, connected)
 
     async def apply_config():
         apply_started.set()
@@ -45,7 +49,7 @@ async def test_integration_write_finishes_before_configuration_publication(
         "free_claude_code.runtime.application.check_credentials",
         AsyncMock(return_value=()),
     )
-    writer = asyncio.create_task(runtime.connect_claude_vscode())
+    writer = asyncio.create_task(runtime.integrations.connect_claude_vscode())
     apply = None
     try:
         assert await asyncio.to_thread(entered.wait, 5)
@@ -53,7 +57,7 @@ async def test_integration_write_finishes_before_configuration_publication(
             writer.cancel()
         apply = asyncio.create_task(apply_config())
         await asyncio.wait_for(apply_started.wait(), 5)
-        configuration.prepare.assert_not_awaited()
+        configuration.prepare.assert_awaited_once()
         configuration.commit.assert_not_awaited()
         assert manager.current_generation_id == 1
         assert not writer.done()
@@ -74,7 +78,41 @@ async def test_integration_write_finishes_before_configuration_publication(
 
 
 @pytest.mark.asyncio
-async def test_awaitable_restart_callback_is_not_executed_under_apply_lock(tmp_path):
+async def test_credential_validation_does_not_block_integrations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = ProviderRuntimeManager(_settings("nvidia_nim/old"))
+    configuration = AsyncMock(spec=ConfigurationService)
+    configuration.prepare.return_value = _prepared(
+        _settings("nvidia_nim/new"), tmp_path
+    )
+    runtime = ApplicationRuntime(manager, configuration=configuration, transcriber=None)
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def check(*_args):
+        entered.set()
+        await release.wait()
+        return ()
+
+    monkeypatch.setattr("free_claude_code.runtime.application.check_credentials", check)
+    apply = asyncio.create_task(runtime.apply_admin_config({}))
+    try:
+        await asyncio.wait_for(entered.wait(), 1)
+        assert (
+            await asyncio.wait_for(runtime.integrations.connect_claude_vscode(), 1)
+        )["connected"]
+        assert not apply.done()
+        configuration.commit.assert_not_awaited()
+    finally:
+        apply.cancel()
+        await asyncio.gather(apply, return_exceptions=True)
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_awaitable_restart_callback_is_not_executed_under_apply_lock(
+    tmp_path: Path,
+) -> None:
     manager = ProviderRuntimeManager(_settings("nvidia_nim/old"))
     configuration = AsyncMock(spec=ConfigurationService)
     prepared = _prepared(
@@ -85,7 +123,9 @@ async def test_awaitable_restart_callback_is_not_executed_under_apply_lock(tmp_p
     callback_tasks = []
 
     async def close_on_restart():
-        callback_tasks.append(asyncio.current_task())
+        task = asyncio.current_task()
+        assert task is not None
+        callback_tasks.append(task)
         await runtime.close()
 
     # A dynamically supplied callback can evade static checking by returning a coroutine.
@@ -123,7 +163,9 @@ async def test_awaitable_restart_callback_is_not_executed_under_apply_lock(tmp_p
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pending", [(), ("PORT",)])
 @pytest.mark.parametrize("fail", [False, True])
-async def test_cancelled_commit_settles_before_shutdown(tmp_path, pending, fail):
+async def test_cancelled_commit_settles_before_shutdown(
+    tmp_path: Path, pending: tuple[str, ...], fail: bool
+) -> None:
     factory = TrackingFactory()
     manager = ProviderRuntimeManager(
         _settings("nvidia_nim/old"), runtime_factory=factory
@@ -177,8 +219,11 @@ async def test_cancelled_commit_settles_before_shutdown(tmp_path, pending, fail)
 @pytest.mark.parametrize("cancel_during_apply", [False, True])
 @pytest.mark.parametrize("previous_cancellation", [False, True])
 async def test_cancellation_at_finalization_handoff_prevents_persistence(
-    monkeypatch, restart_required, cancel_during_apply, previous_cancellation
-):
+    monkeypatch: pytest.MonkeyPatch,
+    restart_required: bool,
+    cancel_during_apply: bool,
+    previous_cancellation: bool,
+) -> None:
     monkeypatch.delenv("MODEL", raising=False)
     monkeypatch.delenv("PORT", raising=False)
     store = ManagedConfigStore()
@@ -241,7 +286,9 @@ async def test_cancellation_at_finalization_handoff_prevents_persistence(
 
 
 @pytest.mark.asyncio
-async def test_cancellation_waiting_for_replacement_does_not_persist(tmp_path):
+async def test_cancellation_waiting_for_replacement_does_not_persist(
+    tmp_path: Path,
+) -> None:
     manager = ProviderRuntimeManager(_settings("nvidia_nim/old"))
     configuration = AsyncMock(spec=ConfigurationService)
     configuration.prepare.return_value = _prepared(
@@ -267,8 +314,8 @@ async def test_cancellation_waiting_for_replacement_does_not_persist(tmp_path):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("shutdown", [False, True])
 async def test_worker_commit_retains_ownership_against_queued_apply(
-    monkeypatch, shutdown
-):
+    monkeypatch: pytest.MonkeyPatch, shutdown: bool
+) -> None:
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     store = ManagedConfigStore()
     store.initialize()
@@ -284,7 +331,9 @@ async def test_worker_commit_retains_ownership_against_queued_apply(
     original = store.commit
     writes = []
 
-    def blocked_commit(values, expected=None):
+    def blocked_commit(
+        values: Mapping[str, str], expected: ManagedConfigSnapshot | None = None
+    ):
         entered.set()
         assert release.wait(5)
         writes.append(values["LOG_LEVEL"])

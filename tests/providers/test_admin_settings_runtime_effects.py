@@ -10,10 +10,10 @@ import asyncio
 import socket
 from unittest.mock import patch
 
+import httpx2
 import pytest
 
 from free_claude_code.cli.server_socket import ServerSockets
-from free_claude_code.config.nim import NimSettings
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from free_claude_code.config.settings import Settings
 from free_claude_code.providers.admission import (
@@ -23,6 +23,7 @@ from free_claude_code.providers.admission import (
 from free_claude_code.providers.admission_policy import ProviderAdmissionLimits
 from free_claude_code.providers.nvidia_nim import NvidiaNimProvider
 from free_claude_code.providers.runtime import build_provider_config
+from tests.mock_calls import keyword_arguments
 from tests.providers.support import immediate_admission
 
 
@@ -66,11 +67,10 @@ def test_settings_http_timeouts_reach_provider_client() -> None:
     with patch(
         "free_claude_code.providers.openai_chat.client.AsyncOpenAI"
     ) as mock_openai:
-        NvidiaNimProvider(
-            config, nim_settings=NimSettings(), admission=immediate_admission()
-        )
-        timeout = mock_openai.call_args[1]["timeout"]
+        NvidiaNimProvider(config, admission=immediate_admission())
+        timeout = keyword_arguments(mock_openai.call_args)["timeout"]
 
+    assert isinstance(timeout, httpx2.Timeout)
     assert timeout.connect == 5.0
     assert timeout.read == 600.0
     assert timeout.write == 15.0
@@ -167,7 +167,8 @@ def test_settings_host_port_bind_configured_loopback() -> None:
 
     with ServerSockets.reserve(settings.host, settings.port) as reserved:
         assert reserved.sockets
-        bound_port = reserved.sockets[0].getsockname()[1]
+        address: tuple[str, int] = reserved.sockets[0].getsockname()
+        bound_port = address[1]
         assert bound_port not in (0, 8082, 8083)
         with socket.create_connection((settings.host, bound_port), timeout=2) as client:
             assert client.getpeername()[1] == bound_port

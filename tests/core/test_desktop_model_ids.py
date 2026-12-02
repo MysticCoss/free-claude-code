@@ -25,7 +25,9 @@ from free_claude_code.core.gateway_model_ids import (
     ],
 )
 @pytest.mark.parametrize("no_thinking", [False, True])
-def test_desktop_ids_roundtrip_without_vendor_fragments(ref, no_thinking):
+def test_desktop_ids_roundtrip_without_vendor_fragments(
+    ref: str, no_thinking: bool
+) -> None:
     wire = desktop_model_id(ref, no_thinking=no_thinking)
     assert wire.startswith("claude-")
     assert "[" not in wire
@@ -46,7 +48,7 @@ def test_desktop_ids_roundtrip_without_vendor_fragments(ref, no_thinking):
         ("m/ab", "m+/a-b"),
     ],
 )
-def test_desktop_munging_matches_documented_scheme(ref, munged):
+def test_desktop_munging_matches_documented_scheme(ref: str, munged: str) -> None:
     assert munge_desktop_ref(ref) == munged
     assert unmunge_desktop_ref(munged) == ref
     assert munge_desktop_ref(unmunge_desktop_ref(munged)) == munged
@@ -64,7 +66,7 @@ def test_desktop_munging_matches_documented_scheme(ref, munged):
         "noprovider",
     ],
 )
-def test_malformed_munged_refs_are_rejected(bad):
+def test_malformed_munged_refs_are_rejected(bad: str) -> None:
     with pytest.raises(ValueError):
         unmunge_desktop_ref(bad)
 
@@ -82,6 +84,6 @@ def test_malformed_munged_refs_are_rejected(bad):
     ],
 )
 @pytest.mark.parametrize("prefix", ["claude-fcc/", "claude-3-fcc/"])
-def test_malformed_reserved_ids_do_not_fall_through(prefix, suffix):
+def test_malformed_reserved_ids_do_not_fall_through(prefix: str, suffix: str) -> None:
     with pytest.raises(ValueError):
         decode_gateway_model_id(prefix + suffix)

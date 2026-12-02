@@ -4,7 +4,7 @@ from dataclasses import replace
 from typing import TypedDict
 
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
-from free_claude_code.config.settings import Settings
+from free_claude_code.config.settings import ENV_KEY_BY_SETTING
 
 from .specs import ConfigFieldSpec
 
@@ -19,7 +19,7 @@ class ProviderFieldOverride(TypedDict, total=False):
 
 _PROVIDER_FIELD_OVERRIDES: dict[str, ProviderFieldOverride] = {
     "ANTHROPIC_API_KEY": {
-        "description": "Anthropic API access with separate usage billing. Messages requests use Anthropic tools and client thinking controls. Native fallback uses other Anthropic models. FCC local web and prompt optimizations apply to compatibility routes.",
+        "description": "Anthropic API access with separate usage billing. Messages requests use Anthropic tools and client thinking controls. Native fallback uses other Anthropic models. FCC local web tools apply to compatibility routes.",
     },
     "OPENAI_API_KEY": {
         "label": "OpenAI API Keys",
@@ -27,7 +27,8 @@ _PROVIDER_FIELD_OVERRIDES: dict[str, ProviderFieldOverride] = {
     },
     "OPENAI_PROXY": {
         "description": (
-            "Optional proxy used for OpenAI sign-in and ChatGPT Codex requests. "
+            "Optional network proxy. Leave blank unless you use one. "
+            "Used for OpenAI sign-in and ChatGPT Codex requests. "
             "Changing it restarts FCC."
         ),
         "restart_required": True,
@@ -407,7 +408,7 @@ def _base_url_field_specs() -> tuple[ConfigFieldSpec, ...]:
     for descriptor in PROVIDER_CATALOG.values():
         if descriptor.base_url_attr is None:
             continue
-        key = _settings_env_key(descriptor.base_url_attr)
+        key = ENV_KEY_BY_SETTING[descriptor.base_url_attr]
         specs.append(
             _with_override(
                 ConfigFieldSpec(
@@ -472,8 +473,9 @@ def _proxy_field_specs() -> tuple[ConfigFieldSpec, ...]:
         specs.append(
             _with_override(
                 ConfigFieldSpec(
-                    key=_settings_env_key(descriptor.proxy_attr),
+                    key=ENV_KEY_BY_SETTING[descriptor.proxy_attr],
                     label=f"{descriptor.display_name} Proxy",
+                    description="Optional network proxy. Leave blank unless you use one",
                     section_id="providers",
                     field_type="secret",
                     settings_attr=descriptor.proxy_attr,
@@ -496,9 +498,3 @@ def _with_override(spec: ConfigFieldSpec) -> ConfigFieldSpec:
         description=override.get("description", spec.description),
         restart_required=override.get("restart_required", spec.restart_required),
     )
-
-
-def _settings_env_key(settings_attr: str) -> str:
-    model_field = Settings.model_fields[settings_attr]
-    alias = model_field.validation_alias
-    return str(alias) if alias is not None else settings_attr

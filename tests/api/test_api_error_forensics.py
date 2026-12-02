@@ -1,7 +1,8 @@
 """Error forensics: 4xx/5xx responses emit correlated, redacted error logs."""
 
 from contextlib import suppress
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
 from fastapi import Request
@@ -11,6 +12,8 @@ from free_claude_code.application.errors import InvalidRequestError
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.diagnostics import attach_upstream_error_body
 from tests.api.support import create_test_app
+from tests.mock_calls import positional_arguments
+from tests.wire_payload import object_payload, response_object
 
 
 class _UpstreamLikeError(RuntimeError):
@@ -22,17 +25,17 @@ def _settings(**updates: object) -> Settings:
 
 
 @pytest.fixture(autouse=True)
-def _redirect_fcc_home(monkeypatch, tmp_path):
+def _redirect_fcc_home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     home = tmp_path / "home"
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
 
 
-def _logged_blob(log_error) -> str:
+def _logged_blob(log_error: MagicMock) -> str:
     """Render captured loguru-style calls (template + args) into plain text."""
     lines: list[str] = []
     for call in log_error.call_args_list:
-        template, *rest = call.args
+        template, *rest = positional_arguments(call)
         values = [str(value) for value in rest]
         lines.append(str(template))
         lines.extend(values)
@@ -140,6 +143,61 @@ def test_verbose_500_includes_upstream_detail():
     blob = _logged_blob(log_error)
     assert "upstream_status=503" in blob
     assert "upstream-marker" in blob
+
+
+def test_verbose_forensics_never_log_a_gemini_query_credential() -> None:
+    app = create_test_app(_settings(log_api_error_tracebacks=True))
+    credential = "query-credential-marker"
+
+    with patch("free_claude_code.api.request_errors.logger.error") as log_error:
+        response = TestClient(app).post(
+            f"/v1beta/models/example:unknownMethod?key={credential}&alt=json", json={}
+        )
+
+    assert response.status_code == 404
+    blob = _logged_blob(log_error)
+    assert credential not in blob
+    assert "[REDACTED]" in blob
+    assert "alt" in blob
+
+
+@pytest.mark.parametrize(
+    ("path", "status_code", "context"),
+    [
+        ("/v1/chat/completions", 400, "Request validation failed"),
+        ("/v1beta/models/example:generateContent", 400, "Request validation failed"),
+        ("/v1/responses", 422, "Request validation failed"),
+        ("/v1beta/models/example:unknownMethod", 404, "HTTP error"),
+    ],
+)
+def test_forensics_report_the_status_each_protocol_returns(
+    path: str, status_code: int, context: str
+) -> None:
+    app = create_test_app(_settings(log_api_error_tracebacks=False))
+
+    with patch("free_claude_code.api.request_errors.logger.error") as log_error:
+        response = TestClient(app).post(path, json={"messages": 1, "input": 1})
+
+    assert response.status_code == status_code, response.text
+    assert f"{context} status={status_code} method=POST" in _logged_blob(log_error)
+
+
+def test_chat_authentication_error_keeps_its_protocol_and_logs_one_line() -> None:
+    app = create_test_app(
+        _settings(
+            log_api_error_tracebacks=False,
+            proxy_auth_enabled=True,
+            proxy_auth_token="proxy-token",
+        )
+    )
+
+    with patch("free_claude_code.api.request_errors.logger.error") as log_error:
+        response = TestClient(app).post("/v1/chat/completions", json={})
+
+    assert response.status_code == 401
+    error = object_payload(response_object(response)["error"])
+    assert error["type"] == "authentication_error"
+    assert "HTTP error status=401" in _logged_blob(log_error)
 
 
 def test_http_error_logs_one_line_and_preserves_response_shape():

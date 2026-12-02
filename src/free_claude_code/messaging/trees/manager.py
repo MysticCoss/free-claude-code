@@ -1,7 +1,7 @@
 """Public facade for atomic messaging tree aggregates."""
 
 import asyncio
-from collections.abc import AsyncIterator, Callable, Coroutine
+from collections.abc import AsyncGenerator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
@@ -120,7 +120,7 @@ class TreeQueueManager:
     @asynccontextmanager
     async def _transaction(
         self, *, worker: NodeClaim | None = None, allow_closing: bool = False
-    ) -> AsyncIterator[TreeTransaction]:
+    ) -> AsyncGenerator[TreeTransaction]:
         async with self._lock:
             if self._closing and worker is None and not allow_closing:
                 raise RuntimeError("Messaging is shutting down")
@@ -170,7 +170,7 @@ class TreeQueueManager:
         parent_reference_id: str | None = None,
     ) -> QueueDecision:
         """Publish one admission before its processor can begin."""
-        node_id = str(incoming.message_id)
+        node_id = incoming.message_id
         scope = incoming.scope
         prompt = incoming.text or ""
         async with self._transaction() as transaction:
@@ -354,6 +354,7 @@ class TreeQueueManager:
 
     async def _finish_claim(self, tree: MessageTree, claim: NodeClaim) -> None:
         """Serialize successor task publication with aggregate detachment."""
+        tree_is_published = False
         try:
             async with self._transaction(worker=claim) as transaction:
                 if self._closing or tree in self._interrupted:

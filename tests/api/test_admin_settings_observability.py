@@ -119,14 +119,14 @@ def test_log_raw_messaging_content_true_logs_text_preview(
     assert settings.log_raw_messaging_content is True
     secret = "raw-discord-text-secret-456"
 
-    def make_message(content: str) -> object:
-        return SimpleNamespace(
-            channel=SimpleNamespace(id="chan_9"),
-            id="msg_7",
-            reference=None,
-            content=content,
-            author=SimpleNamespace(id="user_3", display_name="tester"),
-        )
+    def make_message(content: str) -> MagicMock:
+        message = MagicMock()
+        message.channel = SimpleNamespace(id="chan_9")
+        message.id = "msg_7"
+        message.reference = None
+        message.content = content
+        message.author = SimpleNamespace(id="user_3", display_name="tester")
+        return message
 
     with caplog.at_level(logging.INFO):
         discord_text_message_from_event(

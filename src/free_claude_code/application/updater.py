@@ -34,7 +34,7 @@ from free_claude_code.config.paths import (
     update_work_dir_path,
 )
 from free_claude_code.config.settings import Settings
-from free_claude_code.core.json_types import JsonObject
+from free_claude_code.core.json_types import JsonObject, load_json_value
 from free_claude_code.core.updates import (
     build_archive_url,
     is_newer_version,
@@ -86,7 +86,7 @@ class UpdateCheckFailedError(Exception):
 
 def _load_json(path: Path) -> JsonObject:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = load_json_value(path.read_text(encoding="utf-8"))
     except OSError, ValueError:
         return {}
     return data if isinstance(data, dict) else {}

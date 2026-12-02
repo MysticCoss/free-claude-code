@@ -2,6 +2,7 @@
 
 import time
 
+import httpx
 import pytest
 
 from free_claude_code.providers.opencode import user_agent as ua
@@ -70,7 +71,10 @@ def _patch_fetch(
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-    monkeypatch.setattr(ua.httpx, "AsyncClient", lambda **_kwargs: _Client())
+    def client(**_kwargs: object) -> _Client:
+        return _Client()
+
+    monkeypatch.setattr(ua.httpx, "AsyncClient", client)
     monkeypatch.setattr(ua, "_github_version", fake_github)
     monkeypatch.setattr(ua, "_npm_version", fake_npm)
     return calls
@@ -150,56 +154,36 @@ async def test_fetch_helper_exception_never_raises(
         async def __aexit__(self, *_args: object) -> None:
             return None
 
-    monkeypatch.setattr(ua.httpx, "AsyncClient", lambda **_kwargs: _Client())
+    def client(**_kwargs: object) -> _Client:
+        return _Client()
+
+    monkeypatch.setattr(ua.httpx, "AsyncClient", client)
     assert await ua.ensure_opencode_version() == ua.FALLBACK_VERSION
+
+
+def _release_client(status: int, payload: dict[str, str]) -> httpx.AsyncClient:
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json=payload)
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(respond))
 
 
 @pytest.mark.asyncio
 async def test_github_tag_name_field_is_parsed() -> None:
-    class _Response:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> object:
-            return {"tag_name": "v1.18.32"}
-
-    class _Client:
-        async def get(self, url: str, /, **_kwargs: object) -> _Response:
-            return _Response()
-
-    assert await ua._github_version(_Client()) == "1.18.32"
+    async with _release_client(200, {"tag_name": "v1.18.32"}) as client:
+        assert await ua._github_version(client) == "1.18.32"
 
 
 @pytest.mark.asyncio
 async def test_npm_version_field_is_parsed() -> None:
-    class _Response:
-        def raise_for_status(self) -> None:
-            return None
-
-        def json(self) -> object:
-            return {"version": "1.19.0"}
-
-    class _Client:
-        async def get(self, url: str, /, **_kwargs: object) -> _Response:
-            return _Response()
-
-    assert await ua._npm_version(_Client()) == "1.19.0"
+    async with _release_client(200, {"version": "1.19.0"}) as client:
+        assert await ua._npm_version(client) == "1.19.0"
 
 
 @pytest.mark.asyncio
 async def test_get_json_swallows_http_errors() -> None:
-    class _Response:
-        def raise_for_status(self) -> None:
-            raise RuntimeError("403")
-
-        def json(self) -> object:
-            return {"tag_name": "v1.0.0"}
-
-    class _Client:
-        async def get(self, url: str, /, **_kwargs: object) -> _Response:
-            return _Response()
-
-    assert await ua._get_json(_Client(), "https://example.invalid") is None
+    async with _release_client(403, {"tag_name": "v1.0.0"}) as client:
+        assert await ua._get_json(client, "https://example.invalid") is None
 
 
 def test_field_version_rejects_non_objects() -> None:
