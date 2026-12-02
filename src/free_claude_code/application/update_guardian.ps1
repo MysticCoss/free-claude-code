@@ -93,6 +93,20 @@ function Start-Relaunch {
     }
 }
 
+function Stop-ProcessTree {
+    # Killing uv.exe alone leaves the pytest it started running, still using the
+    # update tree: end the whole tree.
+    param([System.Diagnostics.Process]$Process)
+    # taskkill reports on stderr a process of the tree that ended meanwhile, and
+    # Windows PowerShell would make that an error that stops the guardian.
+    $ErrorActionPreference = "Continue"
+    try {
+        & (Join-Path $env:SystemRoot "System32\taskkill.exe") /PID $Process.Id /T /F *> $null
+    } catch { }
+    # Without taskkill, at least the process itself ends.
+    try { $Process.Kill() } catch { }
+}
+
 function Invoke-LoggedProcess {
     param(
         [string]$FilePath,
@@ -121,14 +135,17 @@ function Invoke-LoggedProcess {
             $proc.StandardError.BaseStream.CopyToAsync($logs[1])
         )
         $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-        while (-not $proc.WaitForExit(1000)) {
-            if ($TimeoutSeconds -gt 0 -and (Get-Date) -gt $deadline) {
-                try { $proc.Kill() } catch { }
-                return -99
-            }
+        $timedOut = $false
+        while (-not $timedOut -and -not $proc.WaitForExit(1000)) {
+            $timedOut = $TimeoutSeconds -gt 0 -and (Get-Date) -gt $deadline
+        }
+        if ($timedOut) {
+            Stop-ProcessTree $proc
+            $null = $proc.WaitForExit(5000)
         }
         # Something the process left behind may hold its output open for good.
         try { $null = [System.Threading.Tasks.Task]::WaitAll($copies, 5000) } catch { }
+        if ($timedOut) { return -99 }
         return $proc.ExitCode
     } finally {
         foreach ($log in $logs) { $log.Dispose() }

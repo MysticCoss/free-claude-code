@@ -813,12 +813,32 @@ function Start-Process {
 }
 $list = Get-Content -LiteralPath $Cases -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($case in $list) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $exit = Invoke-LoggedProcess -FilePath $Python -ProcessArguments @("-c", $case.code) `
         -OutFile (Join-Path $Area "$($case.name).out") -ErrFile (Join-Path $Area "$($case.name).err") `
-        -TimeoutSeconds $case.timeout
-    Write-Output "$($case.name)=$exit"
+        -TimeoutSeconds $case.timeout -WorkingDirectory $Area
+    Write-Output "$($case.name)=$exit $($watch.ElapsedMilliseconds)"
 }
 """
+
+# Python that runs for 20 s, or until the test makes a file named "stop".
+_UNTIL_STOPPED = (
+    "import os, time; "
+    "any(os.path.exists('stop') or time.sleep(0.1) for _ in range(200))"
+)
+
+
+def _released(path: Path) -> bool:
+    """Whether the file can go: Windows refuses while a process holds it open."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            path.unlink()
+            return True
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -826,12 +846,15 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
     """``Start-Process`` finds the process again by its number.
 
     The exit code of one that had ended by then was lost, so on a busy machine a
-    gate that passed at once was red: "pytest failed (exit )".
+    gate that passed at once was red: "pytest failed (exit )". A gate that runs
+    too long ends with all it started: killed alone, ``uv.exe`` left its pytest
+    running in the update tree.
     """
 
     area = tmp_path / "José's 测试 dir"
     area.mkdir()
     size = 300_000
+    child = "held = open('child.held', 'w'); " + _UNTIL_STOPPED
     sources: dict[str, tuple[str, int]] = {
         "passes": ("", 60),
         "fails": ("raise SystemExit(7)", 60),
@@ -840,10 +863,18 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
             f"import sys; sys.stdout.write('o' * {size}); sys.stderr.write('e' * {size})",
             60,
         ),
-        "too long": ("import time; print('begun', flush=True); time.sleep(20)", 2),
+        # Like uv.exe, it starts a process that outlives a kill of its parent.
+        "too long": (
+            "import os, subprocess, sys, time; held = open('too long.held', 'w'); "
+            f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+            "any(os.path.exists('child.held') or time.sleep(0.05) for _ in range(400)); "
+            f"print('begun', flush=True); {_UNTIL_STOPPED}",
+            5,
+        ),
         "leaves a child": (
-            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
-            "'import time; time.sleep(20)'], stdout=sys.stdout, stderr=sys.stderr); "
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {_UNTIL_STOPPED!r}], "
+            "stdout=sys.stdout, stderr=sys.stderr); "
             "print('done', flush=True); raise SystemExit(3)",
             60,
         ),
@@ -860,46 +891,59 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
     )
     harness = tmp_path / "harness.ps1"
     harness.write_text(_LOGGED_PROCESS_HARNESS, encoding="ascii")
+    log = tmp_path / "harness.log"
 
-    begun = time.monotonic()
-    result = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(harness),
-            "-Guardian",
-            str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
-            "-Python",
-            sys.executable,
-            "-Area",
-            str(area),
-            "-Cases",
-            str(cases),
-        ],
-        capture_output=True,
-        timeout=120,
-    )
+    try:
+        # A file, not a pipe: a pipe would keep the test waiting for whatever a
+        # case left running, until it ended on its own.
+        with log.open("wb") as output:
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(harness),
+                    "-Guardian",
+                    str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
+                    "-Python",
+                    sys.executable,
+                    "-Area",
+                    str(area),
+                    "-Cases",
+                    str(cases),
+                ],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+        text = log.read_bytes().decode(errors="replace")
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert dict(
-        line.split("=") for line in result.stdout.decode("ascii").splitlines()
-    ) == {
-        "passes": "0",
-        "fails": "7",
-        "without limit": "5",
-        "much output": "0",
-        "too long": "-99",
-        "leaves a child": "3",
-    }
-    assert (area / "much output.out").read_bytes() == b"o" * size
-    assert (area / "much output.err").read_bytes() == b"e" * size
-    assert (area / "too long.out").read_bytes().split() == [b"begun"]
-    assert (area / "leaves a child.out").read_bytes().split() == [b"done"]
-    # Nobody waits until the last holder of the output is gone.
-    assert time.monotonic() - begun < 20
+        assert result.returncode == 0, text
+        results = [line.partition("=") for line in text.splitlines()]
+        assert {name: outcome.split()[0] for name, _, outcome in results} == {
+            "passes": "0",
+            "fails": "7",
+            "without limit": "5",
+            "much output": "0",
+            "too long": "-99",
+            "leaves a child": "3",
+        }, text
+        assert (area / "much output.out").read_bytes() == b"o" * size
+        assert (area / "much output.err").read_bytes() == b"e" * size
+        assert (area / "too long.out").read_bytes().split() == [b"begun"]
+        assert (area / "leaves a child.out").read_bytes().split() == [b"done"]
+        # Nobody waits 20 s for a process that runs too long, or for what a
+        # process leaves holding its output.
+        took = {name: int(outcome.split()[1]) for name, _, outcome in results}
+        assert took["too long"] < 15_000, text
+        assert took["leaves a child"] < 15_000, text
+        # The process that ran too long is gone, and so is the one it started.
+        assert _released(area / "too long.held")
+        assert _released(area / "child.held"), "the timeout left a child running"
+    finally:
+        (area / "stop").touch()
 
 
 _GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
