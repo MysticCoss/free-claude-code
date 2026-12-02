@@ -2,7 +2,9 @@ import base64
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -1106,14 +1108,19 @@ def _run_posix_guardian(
     system: str = "Linux",
     app: bool = False,
     app_exit: int = 0,
+    gate: str = "",
+    test_timeout: int | None = None,
 ) -> tuple[JsonObject, list[str], str, str]:
     """Run a whole update on a local archive with only stubs around it.
 
-    Returns the final state, every call to uv and to the app installer, the PATH
-    of the relaunched program, and the guardian's own output.
+    ``gate`` is shell code that the stub uv runs in place of pytest. Returns the
+    final state, every call to uv and to the app installer, the PATH of the
+    relaunched program, and the guardian's own output. Fails when anything that
+    the update started still runs after it: the relaunched stub ends at once.
     """
 
-    bash = shutil.which("bash")
+    # The macOS app, opened from Finder, finds the system's bash 3.2.
+    bash = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
     if bash is None or shutil.which("curl") is None:
         pytest.skip("the guardian needs bash and curl")
     if shutil.which("unzip") is None and shutil.which("python3") is None:
@@ -1135,7 +1142,8 @@ def _run_posix_guardian(
         uv,
         f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
-        f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n",
+        f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n"
+        + (f'if [ "$1" = run ]; then\n{gate}fi\n' if gate else ""),
     )
     _executable(
         tool_bin / "fcc-desktop",
@@ -1161,39 +1169,59 @@ def _run_posix_guardian(
         script.read_text(encoding="utf-8"),
     )
     assert patched == 1
+    # A stopped gate gets one second between TERM and KILL: the tests stay short.
+    text, patched = re.subn(
+        r"^GATE_GRACE_SECONDS=\d+$", "GATE_GRACE_SECONDS=1", text, flags=re.MULTILINE
+    )
+    assert patched == 1
     guardian = tmp_path / "update_guardian.sh"
     guardian.write_text(text, encoding="utf-8", newline="\n")
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     progress = tmp_path / "progress.json"
+    command = [
+        bash,
+        str(guardian),
+        "999999999",
+        archive.as_uri(),
+        "5.23.0",
+        str(work_dir),
+        str(progress),
+        base64.b64encode(str(program).encode()).decode("ascii"),
+        "3.14.9",
+        PYTEST_GATE_EXCLUDE,
+        str(tmp_path),
+    ]
+    if test_timeout is not None:
+        command.append(str(test_timeout))
 
-    result = subprocess.run(
-        [
-            bash,
-            str(guardian),
-            "999999999",
-            archive.as_uri(),
-            "5.23.0",
-            str(work_dir),
-            str(progress),
-            base64.b64encode(str(program).encode()).decode("ascii"),
-            "3.14.9",
-            PYTEST_GATE_EXCLUDE,
-            str(tmp_path),
-        ],
-        env={
-            "HOME": str(home),
-            "PATH": str(tools),
-            "UV_PYTHON_PREFERENCE": "system",
-        },
-        capture_output=True,
-        encoding="utf-8",
-        timeout=120,
-    )
+    # Every process that the update starts inherits this pipe, which reads as
+    # closed only once none of them runs any more.
+    watch, held = os.pipe()
+    with open(watch, "rb", buffering=0) as running:
+        try:
+            result = subprocess.run(
+                command,
+                env={
+                    "HOME": str(home),
+                    "PATH": str(tools),
+                    "UV_PYTHON_PREFERENCE": "system",
+                },
+                capture_output=True,
+                encoding="utf-8",
+                timeout=120,
+                # In a session of its own, as the updater starts it.
+                start_new_session=True,
+                pass_fds=(held,),
+            )
+        finally:
+            os.close(held)
+        deadline = time.monotonic() + 30
+        while not relaunched.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        ended = select.select([running], [], [], 10)[0]
 
-    deadline = time.monotonic() + 30
-    while not relaunched.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+    assert ended, "the update left a process running"
     state = load_json_value(progress.read_text(encoding="utf-8"))
     assert isinstance(state, dict)
     made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
@@ -1301,3 +1329,84 @@ def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
     assert "the macOS app was not refreshed (exit 3)" in output
     assert (tmp_path / "work/app.out").read_text(encoding="utf-8") == "from the app\n"
     assert path
+
+
+@_POSIX_ONLY
+def test_posix_guardian_installs_nothing_after_a_red_gate(tmp_path: Path) -> None:
+    state, calls, path, output = _run_posix_guardian(tmp_path, gate="exit 3\n")
+
+    assert state["stage"] == "error", output
+    assert "(pytest exit 3)" in str(state["error"])
+    assert len(calls) == 1, calls
+    assert path == str(tmp_path / "system")
+
+
+def _stuck_gate(ready: Path, then: str = "") -> str:
+    """Shell code for a gate that would run for a minute.
+
+    It starts a process that ignores TERM, as one that is slow to clean up does,
+    and runs ``then`` once that process has written its PID to ``ready``.
+    """
+
+    return (
+        f"sh -c 'trap \"\" TERM; echo $$ >\"$0\"; exec sleep 60' '{ready}' &\n"
+        f"until [ -s '{ready}' ]; do sleep 0.1; done\n"
+        f"{then}exec sleep 60\n"
+    )
+
+
+@_POSIX_ONLY
+def test_posix_guardian_stops_a_gate_that_takes_too_long(tmp_path: Path) -> None:
+    """A stock Mac has no `timeout`, so the gate there had no time limit.
+
+    All of the gate ends, even what ignores TERM: it would go on testing in the
+    update folder.
+    """
+
+    ready = tmp_path / "ready"
+    started = time.monotonic()
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, gate=_stuck_gate(ready), test_timeout=2
+    )
+
+    assert state["stage"] == "error", output
+    assert "pytest timed out after 2 seconds" in str(state["error"])
+    assert ready.read_text(encoding="utf-8").strip()
+    assert len(calls) == 1, calls
+    assert path == str(tmp_path / "system")
+    # Not after the minute that the gate would have taken.
+    assert time.monotonic() - started < 30
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("stop", ["INT", "TERM", "HUP"])
+def test_posix_guardian_ends_its_gate_when_it_is_stopped(
+    tmp_path: Path, stop: str
+) -> None:
+    """Ctrl+C in fcc-update, a closed terminal, a shutdown.
+
+    The signal reaches the guardian's process group, not the gate's own: without
+    the guardian, the gate would go on testing in the update folder.
+    """
+
+    # Nor can the guardian catch a signal that it starts with ignored. An FCC
+    # that an update relaunched ignores SIGINT and SIGHUP, and so do the tests
+    # in its next update gate.
+    if signal.getsignal(signal.Signals[f"SIG{stop}"]) is signal.SIG_IGN:
+        pytest.skip(f"SIG{stop} is ignored here")
+    ready = tmp_path / "ready"
+    started = time.monotonic()
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path,
+        # As a terminal does, to the process group that the guardian leads.
+        gate=_stuck_gate(ready, f'kill -s {stop} -- "-$PPID"\n'),
+    )
+
+    assert state["stage"] == "error", output
+    assert f"stopped by SIG{stop} " in str(state["error"])
+    assert ready.read_text(encoding="utf-8").strip()
+    assert len(calls) == 1, calls
+    assert path == str(tmp_path / "system")
+    assert time.monotonic() - started < 30

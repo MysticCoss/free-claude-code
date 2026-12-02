@@ -25,6 +25,8 @@ TEST_EXCLUDE="$8"
 CWD="$9"
 TEST_TIMEOUT="${10:-3600}"
 WAIT_PID_TIMEOUT="${11:-120}"
+# How long a gate that is stopped has to end after TERM, before KILL.
+GATE_GRACE_SECONDS=5
 
 # Mirrors scripts/install.ps1 $FccCommands (retired entry points included),
 # except fcc-update: the command-line updater runs this guardian itself.
@@ -113,6 +115,22 @@ refresh_macos_app() {
         echo "[guardian] the macOS app was not refreshed (exit $?); see $WORK_DIR/app.out or rerun the installer"
 }
 
+stop_gate() {
+    # TERM the gate's process group, then KILL what is left of it: anything
+    # still running would go on testing in the update folder.
+    local tries=$((GATE_GRACE_SECONDS * 2))
+    kill -TERM -- "-$GATE_PID" 2>/dev/null
+    while kill -0 -- "-$GATE_PID" 2>/dev/null; do
+        if [ "$tries" -le 0 ]; then
+            kill -KILL -- "-$GATE_PID" 2>/dev/null
+            break
+        fi
+        sleep 0.5
+        tries=$((tries - 1))
+    done
+    wait "$GATE_PID" 2>/dev/null
+}
+
 write_state "scheduled" "Waiting for the FCC server to stop..." ""
 
 wait_deadline=$(( $(epoch) + WAIT_PID_TIMEOUT ))
@@ -156,18 +174,39 @@ src_dir="$(find "$WORK_DIR/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -n "$src_dir" ] || fail "The update archive did not contain a source directory."
 
 write_state "testing" "Running the update test gate; this can take several minutes..." ""
+# The gate runs as a process group of its own, which the time limit and an
+# interrupt (Ctrl+C in fcc-update, a closed terminal, a shutdown) end as a
+# whole, KILLing what ignores TERM. This needs no `timeout`, which a stock Mac
+# does not have.
+stopped_by=""
+trap 'stopped_by=SIGINT' INT
+trap 'stopped_by=SIGTERM' TERM
+trap 'stopped_by=SIGHUP' HUP
+set -m
 # cd into the extracted tree first: pytest collects from the *working directory*,
 # not from --project, so inheriting the server's CWD could test the wrong tree.
-if command -v timeout >/dev/null 2>&1; then
-    ( cd "$src_dir" && exec timeout "$TEST_TIMEOUT" \
-        "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
-        >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err"
-else
-    ( cd "$src_dir" && exec \
-        "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
-        >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err"
+( cd "$src_dir" && exec \
+    "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
+    </dev/null >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err" &
+GATE_PID=$!
+set +m
+gate_deadline=$((SECONDS + TEST_TIMEOUT))
+while [ -z "$stopped_by" ] && kill -0 "$GATE_PID" 2>/dev/null; do
+    if [ "$TEST_TIMEOUT" -gt 0 ] && [ "$SECONDS" -ge "$gate_deadline" ]; then
+        stop_gate
+        fail "The update gate is red: pytest timed out after $TEST_TIMEOUT seconds. Nothing was installed; see $WORK_DIR/pytest.out"
+    fi
+    sleep 0.5
+done
+# However the loop ended, never wait for a gate that still runs: only a
+# finished gate gets past this point.
+if [ -n "$stopped_by" ] || kill -0 "$GATE_PID" 2>/dev/null; then
+    stop_gate
+    fail "The update was stopped${stopped_by:+ by $stopped_by} while its test gate ran. Nothing was installed."
 fi
+wait "$GATE_PID"
 test_exit=$?
+trap - INT TERM HUP
 if [ "$test_exit" -ne 0 ]; then
     fail "The update gate is red (pytest exit $test_exit). Nothing was installed; see $WORK_DIR/pytest.out"
 fi
