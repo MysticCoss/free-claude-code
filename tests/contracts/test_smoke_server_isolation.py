@@ -207,25 +207,36 @@ class WindowsPermissionError(PermissionError):
     winerror: int
 
 
+class WindowsOSError(OSError):
+    """Model a Windows directory that is not empty yet, even on Unix."""
+
+    winerror: int
+
+
+@pytest.mark.parametrize(
+    ("error_type", "winerror"),
+    [(WindowsPermissionError, 32), (WindowsOSError, 145)],
+)
 def test_smoke_cleanup_waits_for_windows_handle_release(
-    smoke_config: SmokeConfig, monkeypatch: pytest.MonkeyPatch
+    smoke_config: SmokeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[WindowsPermissionError | WindowsOSError],
+    winerror: int,
 ) -> None:
     from smoke.lib import server_runtime
 
     cleanup = server_runtime.TemporaryDirectory.cleanup
     attempts = []
 
-    def sharing_violation_once(directory: TemporaryDirectory[str]):
+    def held_once(directory: TemporaryDirectory[str]):
         attempts.append(directory.name)
         if len(attempts) == 1:
-            error = WindowsPermissionError("file is still held by terminating child")
-            error.winerror = 32
+            error = error_type("file is still held by terminating child")
+            error.winerror = winerror
             raise error
         cleanup(directory)
 
-    monkeypatch.setattr(
-        server_runtime.TemporaryDirectory, "cleanup", sharing_violation_once
-    )
+    monkeypatch.setattr(server_runtime.TemporaryDirectory, "cleanup", held_once)
     with server_runtime.server_environment({}, caller_home=False) as env:
         private = Path(env["FCC_SMOKE_CONFIG_DIR"])
         assert private.is_dir()
@@ -233,9 +244,19 @@ def test_smoke_cleanup_waits_for_windows_handle_release(
     assert not private.exists()
 
 
-@pytest.mark.parametrize("winerror", [5, 32])
+@pytest.mark.parametrize(
+    ("error_type", "winerror"),
+    [
+        (WindowsPermissionError, 5),
+        (WindowsPermissionError, 32),
+        (WindowsOSError, 145),
+    ],
+)
 def test_smoke_cleanup_does_not_hide_permanent_failures(
-    smoke_config: SmokeConfig, monkeypatch: pytest.MonkeyPatch, winerror: int
+    smoke_config: SmokeConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    error_type: type[WindowsPermissionError | WindowsOSError],
+    winerror: int,
 ) -> None:
     from smoke.lib import server_runtime
 
@@ -244,7 +265,7 @@ def test_smoke_cleanup_does_not_hide_permanent_failures(
 
     def fail(directory: TemporaryDirectory[str]):
         retained.append(directory)
-        error = WindowsPermissionError("cleanup failed")
+        error = error_type("cleanup failed")
         error.winerror = winerror
         raise error
 
@@ -255,7 +276,7 @@ def test_smoke_cleanup_does_not_hide_permanent_failures(
     )
     try:
         with (
-            pytest.raises(PermissionError, match="cleanup failed"),
+            pytest.raises(error_type, match="cleanup failed"),
             server_runtime.server_environment({}, caller_home=False),
         ):
             pass
