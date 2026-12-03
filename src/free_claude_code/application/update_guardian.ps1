@@ -5,10 +5,12 @@
     Spawned by the Admin "Update" flow (free_claude_code.application.updater).
     It waits for the old server process to exit, asserts that no FCC process
     is running (like scripts/install.ps1 Assert-NoFccProcessesRunning),
-    downloads the configured GitHub archive, runs the pytest update gate,
-    installs with `uv tool install --force`, and relaunches the original
-    command. Progress is written to -ProgressFile as JSON consumed by the
-    Admin UI (the server never writes that file; only the guardian does).
+    downloads the configured GitHub archive, checks that the new version
+    installs and imports its server (update_startup_check.py; the test suite
+    runs in CI, not here), installs with `uv tool install --force`, and
+    relaunches the original command. Progress is written to -ProgressFile as
+    JSON consumed by the Admin UI (the server never writes that file; only
+    the guardian does).
 #>
 param(
     [Parameter(Mandatory = $true)][int]$WaitPid,
@@ -18,9 +20,8 @@ param(
     [Parameter(Mandatory = $true)][string]$ProgressFile,
     [Parameter(Mandatory = $true)][string]$RelaunchB64,
     [Parameter(Mandatory = $true)][string]$PythonSpec,
-    [Parameter(Mandatory = $true)][string]$TestExclude,
     [Parameter(Mandatory = $true)][string]$Cwd,
-    [int]$TestTimeoutSeconds = 3600,
+    [int]$CheckTimeoutSeconds = 900,
     [int]$WaitPidTimeoutSeconds = 120
 )
 
@@ -60,8 +61,8 @@ function Update-ProgressFile {
 }
 
 function ConvertTo-NativeArgument {
-    # A command line is one string, so a value holding a space (the pytest -k
-    # expression, a profile path) must carry its own quotes.
+    # A command line is one string, so a value holding a space (a profile path)
+    # must carry its own quotes.
     param([string]$Value)
     if ($Value -and $Value -notmatch '[\s"]') { return $Value }
     # Backslashes are literal unless a quote follows; then each one is doubled.
@@ -94,8 +95,8 @@ function Start-Relaunch {
 }
 
 function Stop-ProcessTree {
-    # Killing uv.exe alone leaves the pytest it started running, still using the
-    # update tree: end the whole tree.
+    # Killing uv.exe alone leaves the Python it started running, still using the
+    # update folder: end the whole tree.
     param([System.Diagnostics.Process]$Process)
     # taskkill reports on stderr a process of the tree that ended meanwhile, and
     # Windows PowerShell would make that an error that stops the guardian.
@@ -210,30 +211,33 @@ try {
         throw "The update archive did not contain a source directory."
     }
 
-    Update-ProgressFile -Stage "testing" -Message (
-        "Running the update test gate against {0}; this can take several minutes." -f $srcDir.Name
-    )
-    # Run the gate from inside the extracted tree: pytest collects from the
-    # working directory, not from --project, so inheriting the server's CWD
-    # could test the wrong tree. Name the interpreter that the install below
-    # uses: left to choose, uv takes a native one on Arm64 machines, and some
-    # dependencies have no wheels for it.
-    $testExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
-        "run", "--python", $PythonSpec, "--project", $srcDir.FullName,
-        "pytest", "-q", "--tb=short", "-k", $TestExclude
-    ) -OutFile (Join-Path $WorkDir "pytest.out") -ErrFile (Join-Path $WorkDir "pytest.err") -TimeoutSeconds $TestTimeoutSeconds -WorkingDirectory $srcDir.FullName
-    if ($testExit -ne 0) {
-        $reason = if ($testExit -eq -99) { "timed out" } else { "failed (exit $testExit)" }
+    Update-ProgressFile -Stage "checking" -Message "Checking that the new version installs and starts..."
+    $spec = "free-claude-code@$($srcDir.FullName.Replace('\', '/'))"
+    # A throwaway environment that uv builds as it builds the installed one:
+    # the new version has to import its server there before it replaces this
+    # one. Name the interpreter that the install below uses: left to choose,
+    # uv takes a native one on Arm64 machines, and some dependencies have no
+    # wheels for it.
+    $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
+        "tool", "run", "--isolated", "--refresh-package", "free-claude-code",
+        "--python", $PythonSpec, "--from", $spec,
+        "python", (Join-Path $WorkDir "update_startup_check.py")
+    ) -OutFile (Join-Path $WorkDir "check.out") -ErrFile (Join-Path $WorkDir "check.err") -TimeoutSeconds $CheckTimeoutSeconds
+    if ($checkExit -ne 0) {
+        $reason = if ($checkExit -eq -99) {
+            "timed out after $CheckTimeoutSeconds seconds"
+        } else {
+            "failed (exit $checkExit)"
+        }
         Update-ProgressFile -Stage "error" -Failure (
-            "The update gate is red: pytest $reason. Nothing was installed; " +
-            "see $WorkDir\pytest.out"
+            "The new version's startup check $reason. Nothing was installed; " +
+            "see $WorkDir\check.err"
         )
         Start-Relaunch
         exit 1
     }
 
-    Update-ProgressFile -Stage "installing" -Message "Installing free-claude-code from the tested archive..."
-    $spec = "free-claude-code@$($srcDir.FullName.Replace('\', '/'))"
+    Update-ProgressFile -Stage "installing" -Message "Installing free-claude-code from the checked archive..."
     $installExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
         "tool", "install", "--force", "--refresh-package", "free-claude-code",
         "--python", $PythonSpec, $spec
@@ -248,7 +252,7 @@ try {
     }
 
     # Success: drop the big artifacts (extracted tree + archive) but keep the
-    # small pytest/install logs for post-mortem until the next apply wipes them.
+    # small check/install logs for post-mortem until the next apply wipes them.
     foreach ($leftover in @($extractRoot, $zipPath)) {
         if (Test-Path -LiteralPath $leftover) {
             Remove-Item -LiteralPath $leftover -Recurse -Force -ErrorAction SilentlyContinue

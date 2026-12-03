@@ -16,11 +16,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from free_claude_code.application import update_startup_check
 from free_claude_code.application import updater as updater_module
 from free_claude_code.application.updater import (
     ACTIVE_STAGES,
     PROGRESS_STALE_SECONDS,
-    PYTEST_GATE_EXCLUDE,
     UpdateCheckFailedError,
     UpdateDisabledError,
     UpdateInProgressError,
@@ -113,8 +113,8 @@ def test_snapshot_reads_guardian_progress(
     progress.write_text(
         json.dumps(
             {
-                "stage": "testing",
-                "message": "Running the pytest gate",
+                "stage": "checking",
+                "message": "Checking that the new version installs and starts...",
                 "updated_ts": time.time(),
             }
         ),
@@ -124,9 +124,9 @@ def test_snapshot_reads_guardian_progress(
 
     snapshot = service.snapshot(_settings())
 
-    assert snapshot["stage"] == "testing"
+    assert snapshot["stage"] == "checking"
     assert snapshot["in_progress"] is True
-    assert snapshot["message"] == "Running the pytest gate"
+    assert snapshot["message"] == "Checking that the new version installs and starts..."
 
 
 def test_snapshot_ignores_stale_progress(
@@ -153,7 +153,7 @@ def test_snapshot_ignores_stale_progress(
 def test_snapshot_surfaces_last_error(tmp_path: Path, installed_version: str) -> None:
     progress = tmp_path / "progress.json"
     progress.write_text(
-        json.dumps({"stage": "error", "error": "pytest gate failed"}),
+        json.dumps({"stage": "error", "error": "the startup check failed"}),
         encoding="utf-8",
     )
     service = _service(tmp_path, SpawnRecorder())
@@ -161,7 +161,7 @@ def test_snapshot_surfaces_last_error(tmp_path: Path, installed_version: str) ->
     snapshot = service.snapshot(_settings())
 
     assert snapshot["in_progress"] is False
-    assert snapshot["last_error"] == "pytest gate failed"
+    assert snapshot["last_error"] == "the startup check failed"
 
 
 @pytest.mark.asyncio
@@ -273,7 +273,12 @@ async def test_apply_schedules_guardian_when_update_available(
     script = Path(command[1] if not win32 else command[command.index("-File") + 1])
     assert script.name == ("update_guardian.ps1" if win32 else "update_guardian.sh")
     assert script.read_text(encoding="utf-8").strip()
-    assert PYTEST_GATE_EXCLUDE in command
+    # The guardian checks the new version with this file before installing it.
+    check = Path(update_startup_check.__file__)
+    assert (script.parent / check.name).read_bytes() == check.read_bytes()
+    # The test suite runs in CI; no update runs it.
+    assert "-TestExclude" not in command
+    assert not [part for part in command if part.startswith("not test_")]
     assert "5.23.0" in command
     progress = service.snapshot(_settings())
     assert progress["target_version"] == "5.23.0"
@@ -336,7 +341,7 @@ async def test_apply_ignores_stale_progress_after_dead_guardian(
 ) -> None:
     progress = tmp_path / "progress.json"
     progress.write_text(
-        json.dumps({"stage": "testing", "updated_ts": time.time() - 5 * 3600}),
+        json.dumps({"stage": "checking", "updated_ts": time.time() - 5 * 3600}),
         encoding="utf-8",
     )
     spawn = SpawnRecorder()
@@ -402,7 +407,7 @@ async def test_run_auto_tick_swallows_check_failures(
 
 @pytest.mark.asyncio
 async def test_active_stages_cover_guardian_progress_windows() -> None:
-    assert {"scheduled", "downloading", "testing", "installing"} == set(ACTIVE_STAGES)
+    assert {"scheduled", "downloading", "checking", "installing"} == set(ACTIVE_STAGES)
 
 
 def test_guardian_scripts_ship_beside_the_updater_module() -> None:
@@ -414,10 +419,9 @@ def test_guardian_scripts_ship_beside_the_updater_module() -> None:
     )
     for script in (ps1, sh):
         assert "uv tool install" in script
-    # pytest collects from the working directory, so both guardians must run
-    # the gate from inside the extracted source tree, never the server's CWD.
-    assert 'cd "$src_dir"' in sh
-    assert "-WorkingDirectory $srcDir.FullName" in ps1
+        # A startup check stands where the test suite ran: CI runs the tests.
+        assert Path(update_startup_check.__file__).name in script
+        assert "pytest" not in script
     # A successful update must clean the extracted tree and archive behind it
     # (once before downloading, once after a successful install).
     assert sh.count('rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"') == 2
@@ -648,7 +652,7 @@ def test_win32_launcher_is_ascii_and_quotes_powershell_values(
         "C:\\Users\\José's 测试\\update_guardian.ps1",
         "-Cwd",
         "C:\\100%\\it's",
-        "-TestExclude",
+        "-TargetVersion",
         "-not-a-flag",
     ]
 
@@ -661,7 +665,7 @@ def test_win32_launcher_is_ascii_and_quotes_powershell_values(
     assert text.endswith("exit /b %errorlevel%\r\n")
     assert _launcher_payload(launcher) == (
         "& 'C:\\Users\\José''s 测试\\update_guardian.ps1' -Cwd 'C:\\100%\\it''s' "
-        "-TestExclude '-not-a-flag'; exit $LASTEXITCODE"
+        "-TargetVersion '-not-a-flag'; exit $LASTEXITCODE"
     )
 
 
@@ -673,8 +677,8 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
     area.mkdir()
     guardian = area / "update_guardian.ps1"
     guardian.write_text(
-        "param([string]$Cwd, [string]$TestExclude)\n"
-        'Write-Output "cwd=$Cwd|exclude=$TestExclude"\n'
+        "param([string]$Cwd, [string]$WorkDir)\n"
+        'Write-Output "cwd=$Cwd|work=$WorkDir"\n'
         "exit 7\n",
         encoding="utf-8-sig",
     )
@@ -689,8 +693,8 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
             str(guardian),
             "-Cwd",
             str(area),
-            "-TestExclude",
-            "not a and not b",
+            "-WorkDir",
+            "C:\\fcc update\\work dir",
         ],
         launcher,
     )
@@ -703,7 +707,7 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
 
     assert result.returncode == 7, result.stderr
     output = result.stdout.decode("utf-8", errors="replace")
-    assert "exclude=not a and not b" in output
+    assert "work=C:\\fcc update\\work dir" in output
     assert "cwd=" in output
 
 
@@ -732,16 +736,18 @@ exit $exit
 def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
     """``Start-Process`` joins its argument list with bare spaces.
 
-    Unquoted, the gate's ``-k`` expression reached pytest as file names: it ran
-    nothing, exited 5, and no Windows update could pass the gate.
+    Unquoted, a value holding a space reached the program as several: a test
+    expression once ran no tests at all, and a profile path would break the same
+    way.
     """
 
     area = tmp_path / "José's 测试 100% dir"
     area.mkdir()
     values = [
-        "-k",
-        PYTEST_GATE_EXCLUDE,
+        "--from",
         "free-claude-code@C:/Users/Ana Núñez/.fcc/update/source",
+        "C:\\Users\\Ana Núñez\\.fcc\\update\\update_startup_check.py",
+        "not a and not b",
         "C:\\ends with a backslash\\",
         'say "hi" \\" twice',
         "plain",
@@ -951,18 +957,33 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
 _GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
 
 
-def _win32_guardian_uv_calls(
-    tmp_path: Path, module_path: str | None = None
-) -> tuple[str, str]:
-    """Run a whole update on a local archive and return what it asks of uv."""
+def _run_win32_guardian(
+    tmp_path: Path,
+    *,
+    module_path: str | None = None,
+    check_exit: int = 0,
+    check_seconds: int = 0,
+    check_timeout: int | None = None,
+) -> tuple[int, JsonObject, list[str]]:
+    """Run a whole update on a local archive with a stub uv.
+
+    The stub's startup check takes about ``check_seconds`` and exits with
+    ``check_exit``. Returns the guardian's exit code, its final state and every
+    call to uv.
+    """
 
     archive = tmp_path / "archive.zip"
     with zipfile.ZipFile(archive, "w") as source:
         source.writestr("free-claude-code-main/pyproject.toml", "")
     tools = tmp_path / "tools"
     tools.mkdir()
+    # ping waits a second between its echoes, in a process of its own.
+    wait = f"ping -n {check_seconds + 1} 127.0.0.1 >nul & " if check_seconds else ""
     (tools / "uv.cmd").write_text(
-        '@>>"%~dp0calls.txt" echo %*\n', encoding="ascii", newline="\r\n"
+        '@>>"%~dp0calls.txt" echo %*\n'
+        f'@if "%1 %2"=="tool run" ({wait}exit /b {check_exit})\n',
+        encoding="ascii",
+        newline="\r\n",
     )
     script = Path(updater_module.__file__).with_name("update_guardian.ps1")
     # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
@@ -1006,40 +1027,70 @@ def _win32_guardian_uv_calls(
             updater_module._NO_RELAUNCH_B64,
             "-PythonSpec",
             _GUARDIAN_PYTHON,
-            "-TestExclude",
-            PYTEST_GATE_EXCLUDE,
             "-Cwd",
             str(tmp_path),
+            *(
+                ["-CheckTimeoutSeconds", str(check_timeout)]
+                if check_timeout is not None
+                else []
+            ),
         ],
         env=environment,
         capture_output=True,
         timeout=120,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
     state = load_json_value(progress.read_text(encoding="utf-8"))
-    assert isinstance(state, dict)
-    assert state["stage"] == "done"
+    assert isinstance(state, dict), result.stdout + result.stderr
     # cmd writes in the OEM code page: a profile path may not decode as UTF-8.
     calls = (tools / "calls.txt").read_text(encoding="utf-8", errors="replace")
-    gate, install = calls.splitlines()
-    return gate, install
+    return result.returncode, state, calls.splitlines()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
-def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> None:
+def test_win32_guardian_checks_on_the_interpreter_it_installs(tmp_path: Path) -> None:
     """FCC on Windows is x64, also on Arm64 machines.
 
-    Left to choose, uv ran the gate on a native interpreter there, and some
-    dependencies have no wheels for it: no update could pass the gate.
+    Left to choose, uv takes a native interpreter there, and some dependencies
+    have no wheels for it: the check would fail for a reason the install never
+    meets.
     """
 
-    gate, install = _win32_guardian_uv_calls(tmp_path)
+    exit_code, state, calls = _run_win32_guardian(tmp_path)
 
-    assert gate.startswith(f"run --python {_GUARDIAN_PYTHON} ")
-    assert " pytest " in gate
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    check, install = calls
+    assert check.startswith(
+        "tool run --isolated --refresh-package free-claude-code "
+        f"--python {_GUARDIAN_PYTHON} --from free-claude-code@"
+    )
+    assert "\\work\\update_startup_check.py" in check.split(" python ", 1)[1]
     assert install.startswith("tool install ")
     assert f" --python {_GUARDIAN_PYTHON} " in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
+    exit_code, state, calls = _run_win32_guardian(tmp_path, check_exit=3)
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    assert "startup check failed (exit 3)" in str(state["error"])
+    assert [call.split()[:2] for call in calls] == [["tool", "run"]]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> None:
+    started = time.monotonic()
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path, check_seconds=60, check_timeout=2
+    )
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    assert "startup check timed out after 2 seconds" in str(state["error"])
+    assert [call.split()[:2] for call in calls] == [["tool", "run"]]
+    # Nobody waits for the check, or for what it started, to end on its own.
+    assert time.monotonic() - started < 30
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -1065,12 +1116,14 @@ def test_win32_guardian_survives_the_module_path_of_powershell_7(
         encoding="ascii",
     )
 
-    gate, install = _win32_guardian_uv_calls(
+    exit_code, state, calls = _run_win32_guardian(
         tmp_path,
         module_path=os.pathsep.join([str(modules), os.environ.get("PSMODULEPATH", "")]),
     )
 
-    assert " pytest " in gate
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    check, install = calls
+    assert check.startswith("tool run ")
     assert install.startswith("tool install ")
 
 
@@ -1108,13 +1161,13 @@ def _run_posix_guardian(
     system: str = "Linux",
     app: bool = False,
     app_exit: int = 0,
-    gate: str = "",
-    test_timeout: int | None = None,
+    check: str = "",
+    check_timeout: int | None = None,
 ) -> tuple[JsonObject, list[str], str, str]:
     """Run a whole update on a local archive with only stubs around it.
 
-    ``gate`` is shell code that the stub uv runs in place of pytest. Returns the
-    final state, every call to uv and to the app installer, the PATH of the
+    ``check`` is shell code that the stub uv runs as the startup check. Returns
+    the final state, every call to uv and to the app installer, the PATH of the
     relaunched program, and the guardian's own output. Fails when anything that
     the update started still runs after it: the relaunched stub ends at once.
     """
@@ -1143,7 +1196,7 @@ def _run_posix_guardian(
         f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
         f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n"
-        + (f'if [ "$1" = run ]; then\n{gate}fi\n' if gate else ""),
+        + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check else ""),
     )
     _executable(
         tool_bin / "fcc-desktop",
@@ -1169,9 +1222,9 @@ def _run_posix_guardian(
         script.read_text(encoding="utf-8"),
     )
     assert patched == 1
-    # A stopped gate gets one second between TERM and KILL: the tests stay short.
+    # A stopped check gets one second between TERM and KILL: the tests stay short.
     text, patched = re.subn(
-        r"^GATE_GRACE_SECONDS=\d+$", "GATE_GRACE_SECONDS=1", text, flags=re.MULTILINE
+        r"^CHECK_GRACE_SECONDS=\d+$", "CHECK_GRACE_SECONDS=1", text, flags=re.MULTILINE
     )
     assert patched == 1
     guardian = tmp_path / "update_guardian.sh"
@@ -1189,11 +1242,10 @@ def _run_posix_guardian(
         str(progress),
         base64.b64encode(str(program).encode()).decode("ascii"),
         "3.14.9",
-        PYTEST_GATE_EXCLUDE,
         str(tmp_path),
     ]
-    if test_timeout is not None:
-        command.append(str(test_timeout))
+    if check_timeout is not None:
+        command.append(str(check_timeout))
 
     # Every process that the update starts inherits this pipe, which reads as
     # closed only once none of them runs any more.
@@ -1245,13 +1297,17 @@ def test_posix_guardian_finds_uv_without_a_login_shell(
     state, calls, path, output = _run_posix_guardian(tmp_path, uv_directory=directory)
 
     assert state["stage"] == "done", output
-    gate, install = calls
-    assert gate.startswith("uv run --project ")
+    check, install = calls
+    assert check.startswith(
+        "uv tool run --isolated --refresh-package free-claude-code "
+        "--python 3.14.9 --from free-claude-code@"
+    )
+    assert "/work/update_startup_check.py " in check.split(" python ", 1)[1]
     assert install.startswith("uv tool install --force ")
-    assert "--managed-python" not in gate + install
-    assert gate.endswith("(preference)") and install.endswith("(preference)")
+    assert "--managed-python" not in check + install
+    assert check.endswith("(preference)") and install.endswith("(preference)")
     # Only the update looks further, and only where uv is: whatever else is
-    # installed there would join the gate. FCC comes back with the PATH it had.
+    # installed there would join the update. FCC comes back with the PATH it had.
     assert path == str(tmp_path / "system")
     searched = (tmp_path / "path of uv.txt").read_text(encoding="utf-8")
     added = (
@@ -1309,11 +1365,14 @@ def test_posix_guardian_uses_only_managed_pythons_on_macos(tmp_path: Path) -> No
     state, calls, _path, output = _run_posix_guardian(tmp_path, system="Darwin")
 
     assert state["stage"] == "done", output
-    gate, install = calls
-    assert gate.startswith("uv run --managed-python --project ")
+    check, install = calls
+    assert check.startswith(
+        "uv tool run --isolated --refresh-package free-claude-code "
+        "--managed-python --python 3.14.9 --from free-claude-code@"
+    )
     assert install.startswith("uv tool install --force ")
     assert " --managed-python --python 3.14.9 " in install
-    assert "(preference)" not in gate + install
+    assert "(preference)" not in check + install
 
 
 @_POSIX_ONLY
@@ -1332,17 +1391,17 @@ def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
 
 
 @_POSIX_ONLY
-def test_posix_guardian_installs_nothing_after_a_red_gate(tmp_path: Path) -> None:
-    state, calls, path, output = _run_posix_guardian(tmp_path, gate="exit 3\n")
+def test_posix_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
+    state, calls, path, output = _run_posix_guardian(tmp_path, check="exit 3\n")
 
     assert state["stage"] == "error", output
-    assert "(pytest exit 3)" in str(state["error"])
+    assert "startup check failed (exit 3)" in str(state["error"])
     assert len(calls) == 1, calls
     assert path == str(tmp_path / "system")
 
 
-def _stuck_gate(ready: Path, then: str = "") -> str:
-    """Shell code for a gate that would run for a minute.
+def _stuck_check(ready: Path, then: str = "") -> str:
+    """Shell code for a startup check that would run for a minute.
 
     It starts a process that ignores TERM, as one that is slow to clean up does,
     and runs ``then`` once that process has written its PID to ``ready``.
@@ -1356,10 +1415,10 @@ def _stuck_gate(ready: Path, then: str = "") -> str:
 
 
 @_POSIX_ONLY
-def test_posix_guardian_stops_a_gate_that_takes_too_long(tmp_path: Path) -> None:
-    """A stock Mac has no `timeout`, so the gate there had no time limit.
+def test_posix_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> None:
+    """A stock Mac has no `timeout`; the guardian keeps the time itself.
 
-    All of the gate ends, even what ignores TERM: it would go on testing in the
+    All of the check ends, even what ignores TERM: it would go on using the
     update folder.
     """
 
@@ -1367,32 +1426,32 @@ def test_posix_guardian_stops_a_gate_that_takes_too_long(tmp_path: Path) -> None
     started = time.monotonic()
 
     state, calls, path, output = _run_posix_guardian(
-        tmp_path, gate=_stuck_gate(ready), test_timeout=2
+        tmp_path, check=_stuck_check(ready), check_timeout=2
     )
 
     assert state["stage"] == "error", output
-    assert "pytest timed out after 2 seconds" in str(state["error"])
+    assert "startup check timed out after 2 seconds" in str(state["error"])
     assert ready.read_text(encoding="utf-8").strip()
     assert len(calls) == 1, calls
     assert path == str(tmp_path / "system")
-    # Not after the minute that the gate would have taken.
+    # Not after the minute that the check would have taken.
     assert time.monotonic() - started < 30
 
 
 @_POSIX_ONLY
 @pytest.mark.parametrize("stop", ["INT", "TERM", "HUP"])
-def test_posix_guardian_ends_its_gate_when_it_is_stopped(
+def test_posix_guardian_ends_its_check_when_it_is_stopped(
     tmp_path: Path, stop: str
 ) -> None:
     """Ctrl+C in fcc-update, a closed terminal, a shutdown.
 
-    The signal reaches the guardian's process group, not the gate's own: without
-    the guardian, the gate would go on testing in the update folder.
+    The signal reaches the guardian's process group, not the check's own:
+    without the guardian, the check would go on in the update folder.
     """
 
     # Nor can the guardian catch a signal that it starts with ignored. An FCC
-    # that an update relaunched ignores SIGINT and SIGHUP, and so do the tests
-    # in its next update gate.
+    # that an update relaunched ignores SIGINT and SIGHUP, and so does an older
+    # guardian's test gate that runs these tests.
     if signal.getsignal(signal.Signals[f"SIG{stop}"]) is signal.SIG_IGN:
         pytest.skip(f"SIG{stop} is ignored here")
     ready = tmp_path / "ready"
@@ -1401,7 +1460,7 @@ def test_posix_guardian_ends_its_gate_when_it_is_stopped(
     state, calls, path, output = _run_posix_guardian(
         tmp_path,
         # As a terminal does, to the process group that the guardian leads.
-        gate=_stuck_gate(ready, f'kill -s {stop} -- "-$PPID"\n'),
+        check=_stuck_check(ready, f'kill -s {stop} -- "-$PPID"\n'),
     )
 
     assert state["stage"] == "error", output

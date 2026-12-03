@@ -59,6 +59,6 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(
         f"FCC update available from {source}: {installed} -> {latest}. "
-        "Running the test gate and installer."
+        "Checking that it starts, then installing it."
     )
     return UPDATE_AVAILABLE

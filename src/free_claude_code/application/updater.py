@@ -4,9 +4,10 @@ The update flow is: ``check`` (read the remote ``pyproject.toml`` version via
 raw.githubusercontent), ``apply`` (schedule a detached guardian process), and
 a full server process exit. The guardian (``update_guardian.ps1`` /
 ``update_guardian.sh``) waits for this process to exit, asserts no other FCC
-processes are running, downloads the configured branch archive, runs the
-pytest gate, installs with ``uv tool install --force``, and relaunches the
-original command.
+processes are running, downloads the configured branch archive, checks that
+the new version installs and imports its server (``update_startup_check.py``;
+the test suite runs in CI, not here), installs with ``uv tool install
+--force``, and relaunches the original command.
 
 Ownership split (avoids any read-modify-write races):
 
@@ -50,15 +51,9 @@ CHECK_TTL_SECONDS = 300.0
 # was killed) so a crashed update run cannot block every future update.
 PROGRESS_STALE_SECONDS = 4 * 60 * 60.0
 # Guardian stages that mean an update run is still in flight.
-ACTIVE_STAGES = frozenset({"scheduled", "downloading", "testing", "installing"})
-# Environment-specific suite failures that must not block the fork's update
-# gate; they remain enforced by CI. Excluded via pytest -k so everything else
-# still has to be green before anything is installed.
-PYTEST_GATE_EXCLUDE = (
-    "not test_admin_versioned_assets_serve_packaged_files "
-    "and not test_launcher_config_composes_with_persistent_codex_config "
-    "and not test_ci_python_identity_parses_toml"
-)
+ACTIVE_STAGES = frozenset({"scheduled", "downloading", "checking", "installing"})
+# What the guardian runs, beside it in the work dir, before it installs.
+_STARTUP_CHECK = "update_startup_check.py"
 # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (win32 only, by value so the
 # module imports cleanly on every platform). DETACHED_PROCESS must NOT be
 # used here: a console-detached powershell.exe starts with no usable stdio,
@@ -307,9 +302,9 @@ class UpdateService:
             "scheduled": True,
             "from_version": current,
             "target_version": remote,
-            "message": "Update started. The server will stop, run the test "
-            "gate, install the new version, and relaunch automatically. This "
-            "can take several minutes.",
+            "message": "Update started. The server will stop, check that the "
+            "new version starts, install it, and relaunch automatically. This "
+            "usually takes a minute or two.",
         }
 
     async def prepare_cli_update(
@@ -396,6 +391,9 @@ class UpdateService:
         shutil.copyfile(source, target)
         if sys.platform != "win32":
             target.chmod(0o755)
+        shutil.copyfile(
+            Path(__file__).with_name(_STARTUP_CHECK), self._work_dir / _STARTUP_CHECK
+        )
         return target
 
     @staticmethod
@@ -480,8 +478,6 @@ class UpdateService:
                 relaunch,
                 "-PythonSpec",
                 python_spec,
-                "-TestExclude",
-                PYTEST_GATE_EXCLUDE,
                 "-Cwd",
                 os.getcwd(),
             ]
@@ -495,6 +491,5 @@ class UpdateService:
             str(self._progress_path),
             relaunch,
             python_version,
-            PYTEST_GATE_EXCLUDE,
             os.getcwd(),
         ]

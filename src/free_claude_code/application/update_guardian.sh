@@ -4,13 +4,15 @@
 # Spawned by the Admin "Update" flow (free_claude_code.application.updater).
 # It waits for the old server process to exit, asserts that no FCC process
 # is running (like scripts/install.sh), downloads the configured GitHub
-# archive, runs the pytest update gate, installs with `uv tool install
-# --force`, and relaunches the original command. Progress is written to the
-# guardian-owned JSON file consumed by the Admin UI.
+# archive, checks that the new version installs and imports its server
+# (update_startup_check.py; the test suite runs in CI, not here), installs
+# with `uv tool install --force`, and relaunches the original command.
+# Progress is written to the guardian-owned JSON file consumed by the Admin
+# UI.
 set -u
 
-if [ "$#" -lt 9 ]; then
-    echo "usage: $0 <wait-pid> <archive-url> <target-version> <work-dir> <progress-file> <relaunch-b64> <python-spec> <test-exclude> <cwd> [test-timeout] [wait-timeout]" >&2
+if [ "$#" -lt 8 ]; then
+    echo "usage: $0 <wait-pid> <archive-url> <target-version> <work-dir> <progress-file> <relaunch-b64> <python-spec> <cwd> [check-timeout] [wait-timeout]" >&2
     exit 2
 fi
 
@@ -21,12 +23,11 @@ WORK_DIR="$4"
 PROGRESS_FILE="$5"
 RELAUNCH_B64="$6"
 PYTHON_SPEC="$7"
-TEST_EXCLUDE="$8"
-CWD="$9"
-TEST_TIMEOUT="${10:-3600}"
-WAIT_PID_TIMEOUT="${11:-120}"
-# How long a gate that is stopped has to end after TERM, before KILL.
-GATE_GRACE_SECONDS=5
+CWD="$8"
+CHECK_TIMEOUT="${9:-900}"
+WAIT_PID_TIMEOUT="${10:-120}"
+# How long a startup check that is stopped has to end after TERM, before KILL.
+CHECK_GRACE_SECONDS=5
 
 # Mirrors scripts/install.ps1 $FccCommands (retired entry points included),
 # except fcc-update: the command-line updater runs this guardian itself.
@@ -115,20 +116,20 @@ refresh_macos_app() {
         echo "[guardian] the macOS app was not refreshed (exit $?); see $WORK_DIR/app.out or rerun the installer"
 }
 
-stop_gate() {
-    # TERM the gate's process group, then KILL what is left of it: anything
-    # still running would go on testing in the update folder.
-    local tries=$((GATE_GRACE_SECONDS * 2))
-    kill -TERM -- "-$GATE_PID" 2>/dev/null
-    while kill -0 -- "-$GATE_PID" 2>/dev/null; do
+stop_check() {
+    # TERM the check's process group, then KILL what is left of it: anything
+    # still running would go on using the update folder.
+    local tries=$((CHECK_GRACE_SECONDS * 2))
+    kill -TERM -- "-$CHECK_PID" 2>/dev/null
+    while kill -0 -- "-$CHECK_PID" 2>/dev/null; do
         if [ "$tries" -le 0 ]; then
-            kill -KILL -- "-$GATE_PID" 2>/dev/null
+            kill -KILL -- "-$CHECK_PID" 2>/dev/null
             break
         fi
         sleep 0.5
         tries=$((tries - 1))
     done
-    wait "$GATE_PID" 2>/dev/null
+    wait "$CHECK_PID" 2>/dev/null
 }
 
 write_state "scheduled" "Waiting for the FCC server to stop..." ""
@@ -173,8 +174,8 @@ fi
 src_dir="$(find "$WORK_DIR/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -n "$src_dir" ] || fail "The update archive did not contain a source directory."
 
-write_state "testing" "Running the update test gate; this can take several minutes..." ""
-# The gate runs as a process group of its own, which the time limit and an
+write_state "checking" "Checking that the new version installs and starts..." ""
+# The check runs as a process group of its own, which the time limit and an
 # interrupt (Ctrl+C in fcc-update, a closed terminal, a shutdown) end as a
 # whole, KILLing what ignores TERM. This needs no `timeout`, which a stock Mac
 # does not have.
@@ -183,35 +184,36 @@ trap 'stopped_by=SIGINT' INT
 trap 'stopped_by=SIGTERM' TERM
 trap 'stopped_by=SIGHUP' HUP
 set -m
-# cd into the extracted tree first: pytest collects from the *working directory*,
-# not from --project, so inheriting the server's CWD could test the wrong tree.
-( cd "$src_dir" && exec \
-    "${UV[@]}" run ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --project "$src_dir" pytest -q --tb=short -k "$TEST_EXCLUDE" ) \
-    </dev/null >"$WORK_DIR/pytest.out" 2>"$WORK_DIR/pytest.err" &
-GATE_PID=$!
+# A throwaway environment that uv builds as it builds the installed one: the
+# new version has to import its server there before it replaces this one.
+"${UV[@]}" tool run --isolated --refresh-package free-claude-code \
+    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" \
+    --from "free-claude-code@${src_dir}" python "$WORK_DIR/update_startup_check.py" \
+    </dev/null >"$WORK_DIR/check.out" 2>"$WORK_DIR/check.err" &
+CHECK_PID=$!
 set +m
-gate_deadline=$((SECONDS + TEST_TIMEOUT))
-while [ -z "$stopped_by" ] && kill -0 "$GATE_PID" 2>/dev/null; do
-    if [ "$TEST_TIMEOUT" -gt 0 ] && [ "$SECONDS" -ge "$gate_deadline" ]; then
-        stop_gate
-        fail "The update gate is red: pytest timed out after $TEST_TIMEOUT seconds. Nothing was installed; see $WORK_DIR/pytest.out"
+check_deadline=$((SECONDS + CHECK_TIMEOUT))
+while [ -z "$stopped_by" ] && kill -0 "$CHECK_PID" 2>/dev/null; do
+    if [ "$CHECK_TIMEOUT" -gt 0 ] && [ "$SECONDS" -ge "$check_deadline" ]; then
+        stop_check
+        fail "The new version's startup check timed out after $CHECK_TIMEOUT seconds. Nothing was installed; see $WORK_DIR/check.err"
     fi
     sleep 0.5
 done
-# However the loop ended, never wait for a gate that still runs: only a
-# finished gate gets past this point.
-if [ -n "$stopped_by" ] || kill -0 "$GATE_PID" 2>/dev/null; then
-    stop_gate
-    fail "The update was stopped${stopped_by:+ by $stopped_by} while its test gate ran. Nothing was installed."
+# However the loop ended, never wait for a check that still runs: only a
+# finished check gets past this point.
+if [ -n "$stopped_by" ] || kill -0 "$CHECK_PID" 2>/dev/null; then
+    stop_check
+    fail "The update was stopped${stopped_by:+ by $stopped_by} during the new version's startup check. Nothing was installed."
 fi
-wait "$GATE_PID"
-test_exit=$?
+wait "$CHECK_PID"
+check_exit=$?
 trap - INT TERM HUP
-if [ "$test_exit" -ne 0 ]; then
-    fail "The update gate is red (pytest exit $test_exit). Nothing was installed; see $WORK_DIR/pytest.out"
+if [ "$check_exit" -ne 0 ]; then
+    fail "The new version's startup check failed (exit $check_exit). Nothing was installed; see $WORK_DIR/check.err"
 fi
 
-write_state "installing" "Installing free-claude-code from the tested archive..." ""
+write_state "installing" "Installing free-claude-code from the checked archive..." ""
 "${UV[@]}" tool install --force --refresh-package free-claude-code \
     ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" "free-claude-code@${src_dir}" \
     >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
@@ -222,7 +224,7 @@ fi
 refresh_macos_app
 
 # Success: drop the big artifacts (extracted tree + archive) but keep the
-# small pytest/install logs for post-mortem until the next apply wipes them.
+# small check/install logs for post-mortem until the next apply wipes them.
 rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"
 
 DONE_TS="$(epoch)"

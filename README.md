@@ -560,7 +560,7 @@ Stop all running FCC commands, then run:
 fcc-update
 ```
 
-`fcc-update` installs this fork from the GitHub branch set by `FCC_UPDATE_REPO` and `FCC_UPDATE_BRANCH` (default `MysticCoss/free-claude-code@main`), the same source as the Admin UI's in-app update. If FCC is already up to date, the command stops. Otherwise, it shows the installed and available versions, runs the update test gate against the downloaded branch, and installs it only when the gate passes. If the version check fails, retry the command.
+`fcc-update` installs this fork from the GitHub branch set by `FCC_UPDATE_REPO` and `FCC_UPDATE_BRANCH` (default `MysticCoss/free-claude-code@main`), the same source as the Admin UI's in-app update. If FCC is already up to date, the command stops. Otherwise, it shows the installed and available versions, downloads the branch, and checks that the new version installs and its server imports in a throwaway environment, without starting it. It installs the new version only when that check passes; otherwise the installed version stays. The update does not run the test suite; CI runs it on pull requests. If the version check fails, retry the command.
 
 To reinstall FCC or change optional components while already up to date, run the [installer](#install) directly.
 
