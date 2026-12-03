@@ -4,10 +4,11 @@ The update flow is: ``check`` (read the remote ``pyproject.toml`` version via
 raw.githubusercontent), ``apply`` (schedule a detached guardian process), and
 a full server process exit. The guardian (``update_guardian.ps1`` /
 ``update_guardian.sh``) waits for this process to exit, asserts no other FCC
-processes are running, downloads the configured branch archive, checks that
-the new version installs and imports its server (``update_startup_check.py``;
-the test suite runs in CI, not here), installs with ``uv tool install
---force``, and relaunches the original command.
+processes are running, downloads the configured branch archive, pins its
+dependencies to the archive's ``uv.lock``, checks that the new version
+installs and imports its server (``update_startup_check.py``; the test suite
+runs in CI, not here), installs with ``uv tool install --force``, and
+relaunches the original command.
 
 Ownership split (avoids any read-modify-write races):
 

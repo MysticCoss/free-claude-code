@@ -955,6 +955,18 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
 
 
 _GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
+# How both guardians export the new version's uv.lock as constraints: every
+# pin, read as it is, of what the install gets (the project itself comes from
+# the archive).
+_LOCK_EXPORT = (
+    "--frozen --no-default-groups --no-emit-project --no-hashes"
+    " --format requirements.txt --color never"
+)
+# What uv says when the archive has no uv.lock.
+_NO_LOCK = (
+    "Unable to find lockfile at `uv.lock`, but `--frozen` was provided. To create"
+    " a lockfile, run `uv lock` or `uv sync` without the flag."
+)
 
 
 def _run_win32_guardian(
@@ -964,12 +976,15 @@ def _run_win32_guardian(
     check_exit: int = 0,
     check_seconds: int = 0,
     check_timeout: int | None = None,
+    export_exit: int = 0,
+    export_errors: tuple[str, ...] = (),
 ) -> tuple[int, JsonObject, list[str]]:
     """Run a whole update on a local archive with a stub uv.
 
-    The stub's startup check takes about ``check_seconds`` and exits with
-    ``check_exit``. Returns the guardian's exit code, its final state and every
-    call to uv.
+    The stub's export of the lock writes the lines ``export_errors`` and exits
+    with ``export_exit``. Its startup check takes about ``check_seconds`` and
+    exits with ``check_exit``. Returns the guardian's exit code, its final state
+    and every call to uv.
     """
 
     archive = tmp_path / "archive.zip"
@@ -981,7 +996,12 @@ def _run_win32_guardian(
     wait = f"ping -n {check_seconds + 1} 127.0.0.1 >nul & " if check_seconds else ""
     (tools / "uv.cmd").write_text(
         '@>>"%~dp0calls.txt" echo %*\n'
-        f'@if "%1 %2"=="tool run" ({wait}exit /b {check_exit})\n',
+        '@if "%1"=="export" goto export\n'
+        f'@if "%1 %2"=="tool run" ({wait}exit /b {check_exit})\n'
+        "@exit /b 0\n"
+        ":export\n"
+        + "".join(f"@>&2 echo {line}\n" for line in export_errors)
+        + f"@exit /b {export_exit}\n",
         encoding="ascii",
         newline="\r\n",
     )
@@ -1059,14 +1079,66 @@ def test_win32_guardian_checks_on_the_interpreter_it_installs(tmp_path: Path) ->
     exit_code, state, calls = _run_win32_guardian(tmp_path)
 
     assert (exit_code, state["stage"]) == (0, "done"), state
-    check, install = calls
+    _export, check, install = calls
     assert check.startswith(
         "tool run --isolated --refresh-package free-claude-code "
-        f"--python {_GUARDIAN_PYTHON} --from free-claude-code@"
+        f"--python {_GUARDIAN_PYTHON} --constraints "
     )
     assert "\\work\\update_startup_check.py" in check.split(" python ", 1)[1]
     assert install.startswith("tool install ")
     assert f" --python {_GUARDIAN_PYTHON} " in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_pins_the_check_and_the_install_to_the_lock(
+    tmp_path: Path,
+) -> None:
+    """CI tests the versions in uv.lock; left to resolve, uv takes the newest.
+
+    The check also gets the pins, to refuse what they leave out.
+    """
+
+    exit_code, state, calls = _run_win32_guardian(tmp_path)
+
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    work = tmp_path / "work"
+    constraints = work / "constraints.txt"
+    assert calls[0] == (
+        f"export --project {work / 'source' / 'free-claude-code-main'} {_LOCK_EXPORT}"
+        f" --output-file {constraints}"
+    )
+    _export, check, install = calls
+    assert f" --constraints {constraints} --from free-claude-code@" in check
+    assert check.endswith(f" {work / 'update_startup_check.py'} {constraints}")
+    assert f" --constraints {constraints} free-claude-code@" in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+@pytest.mark.parametrize(
+    ("errors", "ending"),
+    [
+        (
+            ("warning: first", f"error: {_NO_LOCK}", "hint: last"),
+            f". uv says: {_NO_LOCK}",
+        ),
+        (("uv stopped",), "; see {work}\\export.err"),
+    ],
+)
+def test_win32_guardian_installs_nothing_without_a_usable_lock(
+    tmp_path: Path, errors: tuple[str, ...], ending: str
+) -> None:
+    """A lock that is missing, unreadable, or needs a newer uv: uv says which."""
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path, export_exit=2, export_errors=errors
+    )
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    assert state["error"] == (
+        "The new version's uv.lock could not be used (uv export exit 2)."
+        " Nothing was installed" + ending.format(work=tmp_path / "work")
+    )
+    assert [call.split()[0] for call in calls] == ["export"]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -1075,7 +1147,10 @@ def test_win32_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) ->
 
     assert (exit_code, state["stage"]) == (1, "error"), state
     assert "startup check failed (exit 3)" in str(state["error"])
-    assert [call.split()[:2] for call in calls] == [["tool", "run"]]
+    assert [call.split()[:2] for call in calls] == [
+        ["export", "--project"],
+        ["tool", "run"],
+    ]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -1088,7 +1163,10 @@ def test_win32_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> Non
 
     assert (exit_code, state["stage"]) == (1, "error"), state
     assert "startup check timed out after 2 seconds" in str(state["error"])
-    assert [call.split()[:2] for call in calls] == [["tool", "run"]]
+    assert [call.split()[:2] for call in calls] == [
+        ["export", "--project"],
+        ["tool", "run"],
+    ]
     # Nobody waits for the check, or for what it started, to end on its own.
     assert time.monotonic() - started < 30
 
@@ -1122,9 +1200,55 @@ def test_win32_guardian_survives_the_module_path_of_powershell_7(
     )
 
     assert (exit_code, state["stage"]) == (0, "done"), state
-    check, install = calls
+    export, check, install = calls
+    assert export.startswith("export ")
     assert check.startswith("tool run ")
     assert install.startswith("tool install ")
+
+
+def test_guardians_export_this_lock_as_pins_that_the_check_reads(
+    tmp_path: Path,
+) -> None:
+    """Every installed guardian exports the lock of each later version this way.
+
+    A lock that uv cannot export so stops every update, and a dependency that
+    is not pinned by version (a Git or path one) fails every startup check.
+    """
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not installed")
+    root = Path(__file__).resolve().parents[2]
+    constraints = tmp_path / "constraints.txt"
+
+    result = subprocess.run(
+        [
+            uv,
+            "export",
+            "--project",
+            str(root),
+            *_LOCK_EXPORT.split(),
+            "--output-file",
+            str(constraints),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    pins = [
+        line
+        for line in constraints.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith(("#", " "))
+    ]
+    assert len(pins) > 50
+    assert [line for line in pins if not update_startup_check.PIN.match(line)] == []
+    assert not any(
+        line.lower().startswith(f"{update_startup_check.DISTRIBUTION}==")
+        for line in pins
+    )
 
 
 # What the POSIX guardian calls, next to uv and the program it relaunches.
@@ -1163,13 +1287,15 @@ def _run_posix_guardian(
     app_exit: int = 0,
     check: str = "",
     check_timeout: int | None = None,
+    export: str = "",
 ) -> tuple[JsonObject, list[str], str, str]:
     """Run a whole update on a local archive with only stubs around it.
 
-    ``check`` is shell code that the stub uv runs as the startup check. Returns
-    the final state, every call to uv and to the app installer, the PATH of the
-    relaunched program, and the guardian's own output. Fails when anything that
-    the update started still runs after it: the relaunched stub ends at once.
+    ``check`` and ``export`` are shell code that the stub uv runs as the startup
+    check and as the export of the lock. Returns the final state, every call to
+    uv and to the app installer, the PATH of the relaunched program, and the
+    guardian's own output. Fails when anything that the update started still
+    runs after it: the relaunched stub ends at once.
     """
 
     # The macOS app, opened from Finder, finds the system's bash 3.2.
@@ -1196,7 +1322,8 @@ def _run_posix_guardian(
         f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
         f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n"
-        + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check else ""),
+        + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check else "")
+        + (f'if [ "$1" = "export" ]; then\n{export}fi\n' if export else ""),
     )
     _executable(
         tool_bin / "fcc-desktop",
@@ -1297,15 +1424,15 @@ def test_posix_guardian_finds_uv_without_a_login_shell(
     state, calls, path, output = _run_posix_guardian(tmp_path, uv_directory=directory)
 
     assert state["stage"] == "done", output
-    check, install = calls
+    export, check, install = calls
     assert check.startswith(
         "uv tool run --isolated --refresh-package free-claude-code "
-        "--python 3.14.9 --from free-claude-code@"
+        "--python 3.14.9 --constraints "
     )
     assert "/work/update_startup_check.py " in check.split(" python ", 1)[1]
     assert install.startswith("uv tool install --force ")
     assert "--managed-python" not in check + install
-    assert check.endswith("(preference)") and install.endswith("(preference)")
+    assert all(call.endswith("(preference)") for call in (export, check, install))
     # Only the update looks further, and only where uv is: whatever else is
     # installed there would join the update. FCC comes back with the PATH it had.
     assert path == str(tmp_path / "system")
@@ -1352,7 +1479,7 @@ def test_posix_guardian_repairs_an_installed_macos_app(
         "fcc-desktop --refresh-macos-app" in calls,
         len(calls),
         "not refreshed" in output,
-    ) == (refreshed, 4 if refreshed else 2, False)
+    ) == (refreshed, 5 if refreshed else 3, False)
 
 
 @_POSIX_ONLY
@@ -1365,14 +1492,14 @@ def test_posix_guardian_uses_only_managed_pythons_on_macos(tmp_path: Path) -> No
     state, calls, _path, output = _run_posix_guardian(tmp_path, system="Darwin")
 
     assert state["stage"] == "done", output
-    check, install = calls
+    export, check, install = calls
     assert check.startswith(
         "uv tool run --isolated --refresh-package free-claude-code "
-        "--managed-python --python 3.14.9 --from free-claude-code@"
+        "--managed-python --python 3.14.9 --constraints "
     )
     assert install.startswith("uv tool install --force ")
     assert " --managed-python --python 3.14.9 " in install
-    assert "(preference)" not in check + install
+    assert "(preference)" not in export + check + install
 
 
 @_POSIX_ONLY
@@ -1391,12 +1518,69 @@ def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
 
 
 @_POSIX_ONLY
+def test_posix_guardian_pins_the_check_and_the_install_to_the_lock(
+    tmp_path: Path,
+) -> None:
+    """CI tests the versions in uv.lock; left to resolve, uv takes the newest.
+
+    The check also gets the pins, to refuse what they leave out.
+    """
+
+    state, calls, _path, output = _run_posix_guardian(tmp_path)
+
+    assert state["stage"] == "done", output
+    work = tmp_path / "work"
+    constraints = work / "constraints.txt"
+    assert calls[0] == (
+        f"uv export --project {work}/source/free-claude-code-main {_LOCK_EXPORT}"
+        f" --output-file {constraints} (preference)"
+    )
+    _export, check, install = calls
+    assert f" --constraints {constraints} --from free-claude-code@" in check
+    assert check.endswith(f" {work}/update_startup_check.py {constraints} (preference)")
+    assert f" --constraints {constraints} free-claude-code@" in install
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("stderr", "ending"),
+    [
+        (f"warning: first\nerror: {_NO_LOCK}\nhint: last\n", f". uv says: {_NO_LOCK}"),
+        (
+            # Quotes, backslashes and control characters would break the JSON.
+            'error: The "uv.lock" at C:\\x\\y is bad\t\x1b.\n',
+            ". uv says: The uv.lock at C:xy is bad.",
+        ),
+        # Nor is the last line lost without a newline.
+        ("error: Required uv version `>=9`", ". uv says: Required uv version `>=9`"),
+        ("uv stopped\n", "; see {work}/export.err"),
+    ],
+)
+def test_posix_guardian_installs_nothing_without_a_usable_lock(
+    tmp_path: Path, stderr: str, ending: str
+) -> None:
+    """A lock that is missing, unreadable, or needs a newer uv: uv says which."""
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, export=f"printf '%s' '{stderr}' >&2\nexit 2\n"
+    )
+
+    assert state["stage"] == "error", output
+    assert state["error"] == (
+        "The new version's uv.lock could not be used (uv export exit 2)."
+        " Nothing was installed" + ending.format(work=tmp_path / "work")
+    )
+    assert len(calls) == 1 and calls[0].startswith("uv export "), calls
+    assert path == str(tmp_path / "system")
+
+
+@_POSIX_ONLY
 def test_posix_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
     state, calls, path, output = _run_posix_guardian(tmp_path, check="exit 3\n")
 
     assert state["stage"] == "error", output
     assert "startup check failed (exit 3)" in str(state["error"])
-    assert len(calls) == 1, calls
+    assert len(calls) == 2, calls
     assert path == str(tmp_path / "system")
 
 
@@ -1432,7 +1616,7 @@ def test_posix_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> Non
     assert state["stage"] == "error", output
     assert "startup check timed out after 2 seconds" in str(state["error"])
     assert ready.read_text(encoding="utf-8").strip()
-    assert len(calls) == 1, calls
+    assert len(calls) == 2, calls
     assert path == str(tmp_path / "system")
     # Not after the minute that the check would have taken.
     assert time.monotonic() - started < 30
@@ -1466,6 +1650,6 @@ def test_posix_guardian_ends_its_check_when_it_is_stopped(
     assert state["stage"] == "error", output
     assert f"stopped by SIG{stop} " in str(state["error"])
     assert ready.read_text(encoding="utf-8").strip()
-    assert len(calls) == 1, calls
+    assert len(calls) == 2, calls
     assert path == str(tmp_path / "system")
     assert time.monotonic() - started < 30

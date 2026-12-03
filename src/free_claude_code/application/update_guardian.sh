@@ -4,11 +4,11 @@
 # Spawned by the Admin "Update" flow (free_claude_code.application.updater).
 # It waits for the old server process to exit, asserts that no FCC process
 # is running (like scripts/install.sh), downloads the configured GitHub
-# archive, checks that the new version installs and imports its server
-# (update_startup_check.py; the test suite runs in CI, not here), installs
-# with `uv tool install --force`, and relaunches the original command.
-# Progress is written to the guardian-owned JSON file consumed by the Admin
-# UI.
+# archive, pins its dependencies to the archive's uv.lock, checks that the new
+# version installs and imports its server (update_startup_check.py; the test
+# suite runs in CI, not here), installs with `uv tool install --force`, and
+# relaunches the original command. Progress is written to the guardian-owned
+# JSON file consumed by the Admin UI.
 set -u
 
 if [ "$#" -lt 8 ]; then
@@ -175,6 +175,32 @@ src_dir="$(find "$WORK_DIR/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -n "$src_dir" ] || fail "The update archive did not contain a source directory."
 
 write_state "checking" "Checking that the new version installs and starts..." ""
+# Pin every dependency to the version in the new version's uv.lock, which CI
+# tested: left to resolve, uv takes the newest of each. Read as it is, so that
+# a mirror set for uv cannot make it look out of date; the check below refuses a
+# lock that leaves something unpinned. A lock that is missing or unreadable, or
+# needs a newer uv, stops the update here.
+constraints="$WORK_DIR/constraints.txt"
+"${UV[@]}" export --project "$src_dir" --frozen --no-default-groups --no-emit-project \
+    --no-hashes --format requirements.txt --color never --output-file "$constraints" \
+    </dev/null >"$WORK_DIR/export.out" 2>"$WORK_DIR/export.err"
+export_exit=$?
+if [ "$export_exit" -ne 0 ]; then
+    reason=""
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in "error: "*) reason="${line#error: }"; break ;; esac
+    done <"$WORK_DIR/export.err"
+    # What the progress JSON can hold as it is.
+    reason=${reason//[[:cntrl:]]/}
+    reason=${reason//\"/}
+    reason=${reason//\\/}
+    if [ -n "$reason" ]; then
+        reason=". uv says: $reason"
+    else
+        reason="; see $WORK_DIR/export.err"
+    fi
+    fail "The new version's uv.lock could not be used (uv export exit $export_exit). Nothing was installed$reason"
+fi
 # The check runs as a process group of its own, which the time limit and an
 # interrupt (Ctrl+C in fcc-update, a closed terminal, a shutdown) end as a
 # whole, KILLing what ignores TERM. This needs no `timeout`, which a stock Mac
@@ -187,8 +213,8 @@ set -m
 # A throwaway environment that uv builds as it builds the installed one: the
 # new version has to import its server there before it replaces this one.
 "${UV[@]}" tool run --isolated --refresh-package free-claude-code \
-    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" \
-    --from "free-claude-code@${src_dir}" python "$WORK_DIR/update_startup_check.py" \
+    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" --constraints "$constraints" \
+    --from "free-claude-code@${src_dir}" python "$WORK_DIR/update_startup_check.py" "$constraints" \
     </dev/null >"$WORK_DIR/check.out" 2>"$WORK_DIR/check.err" &
 CHECK_PID=$!
 set +m
@@ -215,8 +241,8 @@ fi
 
 write_state "installing" "Installing free-claude-code from the checked archive..." ""
 "${UV[@]}" tool install --force --refresh-package free-claude-code \
-    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" "free-claude-code@${src_dir}" \
-    >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
+    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" --constraints "$constraints" \
+    "free-claude-code@${src_dir}" >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
 install_exit=$?
 if [ "$install_exit" -ne 0 ]; then
     fail "uv tool install failed (exit $install_exit); the previous version is still installed. See $WORK_DIR/install.err"

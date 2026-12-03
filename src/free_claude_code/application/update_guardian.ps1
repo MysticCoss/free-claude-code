@@ -5,12 +5,12 @@
     Spawned by the Admin "Update" flow (free_claude_code.application.updater).
     It waits for the old server process to exit, asserts that no FCC process
     is running (like scripts/install.ps1 Assert-NoFccProcessesRunning),
-    downloads the configured GitHub archive, checks that the new version
-    installs and imports its server (update_startup_check.py; the test suite
-    runs in CI, not here), installs with `uv tool install --force`, and
-    relaunches the original command. Progress is written to -ProgressFile as
-    JSON consumed by the Admin UI (the server never writes that file; only
-    the guardian does).
+    downloads the configured GitHub archive, pins its dependencies to the
+    archive's uv.lock, checks that the new version installs and imports its
+    server (update_startup_check.py; the test suite runs in CI, not here),
+    installs with `uv tool install --force`, and relaunches the original
+    command. Progress is written to -ProgressFile as JSON consumed by the
+    Admin UI (the server never writes that file; only the guardian does).
 #>
 param(
     [Parameter(Mandatory = $true)][int]$WaitPid,
@@ -213,6 +213,30 @@ try {
 
     Update-ProgressFile -Stage "checking" -Message "Checking that the new version installs and starts..."
     $spec = "free-claude-code@$($srcDir.FullName.Replace('\', '/'))"
+    # Pin every dependency to the version in the new version's uv.lock, which
+    # CI tested: left to resolve, uv takes the newest of each. Read as it is,
+    # so that a mirror set for uv cannot make it look out of date; the check
+    # below refuses a lock that leaves something unpinned. A lock that is
+    # missing or unreadable, or needs a newer uv, stops the update here.
+    $constraints = Join-Path $WorkDir "constraints.txt"
+    $exportErr = Join-Path $WorkDir "export.err"
+    $exportExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
+        "export", "--project", $srcDir.FullName, "--frozen", "--no-default-groups",
+        "--no-emit-project", "--no-hashes", "--format", "requirements.txt",
+        "--color", "never", "--output-file", $constraints
+    ) -OutFile (Join-Path $WorkDir "export.out") -ErrFile $exportErr
+    if ($exportExit -ne 0) {
+        $reason = [System.IO.File]::ReadAllLines($exportErr, [System.Text.Encoding]::UTF8) |
+            Where-Object { $_.StartsWith("error: ", [System.StringComparison]::Ordinal) } |
+            Select-Object -First 1
+        $ending = if ($reason) { ". uv says: " + $reason.Substring(7) } else { "; see $exportErr" }
+        Update-ProgressFile -Stage "error" -Failure (
+            "The new version's uv.lock could not be used (uv export exit $exportExit). " +
+            "Nothing was installed$ending"
+        )
+        Start-Relaunch
+        exit 1
+    }
     # A throwaway environment that uv builds as it builds the installed one:
     # the new version has to import its server there before it replaces this
     # one. Name the interpreter that the install below uses: left to choose,
@@ -220,8 +244,8 @@ try {
     # wheels for it.
     $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
         "tool", "run", "--isolated", "--refresh-package", "free-claude-code",
-        "--python", $PythonSpec, "--from", $spec,
-        "python", (Join-Path $WorkDir "update_startup_check.py")
+        "--python", $PythonSpec, "--constraints", $constraints, "--from", $spec,
+        "python", (Join-Path $WorkDir "update_startup_check.py"), $constraints
     ) -OutFile (Join-Path $WorkDir "check.out") -ErrFile (Join-Path $WorkDir "check.err") -TimeoutSeconds $CheckTimeoutSeconds
     if ($checkExit -ne 0) {
         $reason = if ($checkExit -eq -99) {
@@ -240,7 +264,7 @@ try {
     Update-ProgressFile -Stage "installing" -Message "Installing free-claude-code from the checked archive..."
     $installExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
         "tool", "install", "--force", "--refresh-package", "free-claude-code",
-        "--python", $PythonSpec, $spec
+        "--python", $PythonSpec, "--constraints", $constraints, $spec
     ) -OutFile (Join-Path $WorkDir "install.out") -ErrFile (Join-Path $WorkDir "install.err")
     if ($installExit -ne 0) {
         Update-ProgressFile -Stage "error" -Failure (
