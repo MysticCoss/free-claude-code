@@ -46,10 +46,9 @@ def server_environment(
                 directory.cleanup()
                 break
             except OSError as error:
-                if (
-                    getattr(error, "winerror", None) not in (32, 145)
-                    or time.monotonic() >= deadline
-                ):
+                # object, not Any: only Windows declares winerror.
+                winerror: object = getattr(error, "winerror", None)
+                if winerror not in (32, 145) or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
 
