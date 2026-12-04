@@ -186,27 +186,30 @@ async def interrupted_workflow(
         process, store=storage, unexpected_failure_callback=notifications.append
     )
     workflow._tree_queue = manager
-    await manager.admit(message("root"), "status-root")
-    await manager.admit(
-        message("child"), "status-child", parent_reference_id="status-root"
-    )
-    await manager.admit(
-        message("sibling"), "status-sibling", parent_reference_id="root"
-    )
-    await manager.admit(message("healthy"), "status-healthy")
-    await storage.database.run(
-        lambda connection: connection.execute(
-            "CREATE TRIGGER reject_session BEFORE UPDATE ON messaging_nodes "
-            "WHEN NEW.session_id='rejected-session' "
-            "BEGIN SELECT RAISE(ABORT, 'test storage failure'); END"
-        )
-    )
-    fail_now.set()
-    await asyncio.wait_for(faulted.wait(), 3)
-    await storage.database.run(
-        lambda connection: connection.execute("DROP TRIGGER reject_session")
-    )
+    # The faulted root worker ignores cancellation until release is set, so
+    # release it however setup ends: a failed setup must not hang the loop.
     try:
+        await manager.admit(message("root"), "status-root")
+        await manager.admit(
+            message("child"), "status-child", parent_reference_id="status-root"
+        )
+        await manager.admit(
+            message("sibling"), "status-sibling", parent_reference_id="root"
+        )
+        await manager.admit(message("healthy"), "status-healthy")
+        await storage.database.run(
+            lambda connection: connection.execute(
+                "CREATE TRIGGER reject_session BEFORE UPDATE ON messaging_nodes "
+                "WHEN NEW.session_id='rejected-session' "
+                "BEGIN SELECT RAISE(ABORT, 'test storage failure'); END"
+            )
+        )
+        fail_now.set()
+        # Loaded CI runners take seconds for this setup.
+        await asyncio.wait_for(faulted.wait(), 30)
+        await storage.database.run(
+            lambda connection: connection.execute("DROP TRIGGER reject_session")
+        )
         yield workflow, storage, release, notifications, cancelled
     finally:
         release.set()

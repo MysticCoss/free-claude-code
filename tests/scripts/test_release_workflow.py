@@ -50,8 +50,13 @@ def test_post_merge_serializes_and_limits_publish_permissions() -> None:
     assert publish["environment"] == "pypi"
     assert publish["permissions"] == {"contents": "write", "id-token": "write"}
     assert cache["permissions"] == {"contents": "read"}
+    assert cache["if"] == "github.ref == 'refs/heads/main'"
+    # The fork releases by merging into main; only upstream publishes to PyPI.
+    assert publish["if"] == (
+        "github.ref == 'refs/heads/main' && "
+        "github.repository == 'Alishahryar1/free-claude-code'"
+    )
     for job in (cache, publish):
-        assert job["if"] == "github.ref == 'refs/heads/main'"
         checkout = next(
             s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")
         )
@@ -84,6 +89,8 @@ def test_title_edits_only_trigger_the_separate_required_check() -> None:
     assert "version-policy" not in tests["jobs"]
     job = policy["jobs"]["version-policy"]
     assert job["name"] == "Version policy"
+    # The fork's rule is the Fork version policy job of release-gate.yml.
+    assert job["if"] == "github.repository == 'Alishahryar1/free-claude-code'"
     assert job["permissions"] == {"contents": "read", "pull-requests": "read"}
     checkout = next(
         s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@")
