@@ -1,0 +1,57 @@
+name: fcc-update against main
+
+# A throw-away check, pushed alone to the temporary branch e2e/auto-update and
+# deleted afterwards. It runs the Release gate's fcc-update scenario against
+# main as installations see it now: main's own build, installed with a lower
+# version, updates itself with fcc-update from MysticCoss/free-claude-code@main.
+on:
+  push:
+    branches: [e2e/auto-update]
+
+permissions:
+  contents: read
+
+jobs:
+  cli:
+    name: fcc-update (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux
+            runner: ubuntu-latest
+          - name: macOS
+            runner: macos-latest
+          - name: Windows
+            runner: windows-latest
+    env:
+      E2E_REPO: MysticCoss/free-claude-code
+      E2E_BRANCH: main
+      E2E_TARGET: 6.19.71+f1.0
+      E2E_PYTHON: 3.14.10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0a0e6cdfcbe4bd0294a0e4c2159f3627e06f831f
+          persist-credentials: false
+
+      - name: fcc-update to main
+        if: runner.os != 'Windows'
+        run: /bin/bash .github/e2e/posix.sh cli
+
+      # cmd, not the default PowerShell 7: its module path would leak into Windows PowerShell.
+      - name: fcc-update to main (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github\e2e\run.ps1 -Scenario cli
+
+      - name: Keep the logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: fcc-update-${{ matrix.name }}
+          path: ${{ runner.os == 'Windows' && 'C:\fcc\out' || format('{0}/fcc/out', runner.temp) }}
+          if-no-files-found: ignore
+          retention-days: 3
