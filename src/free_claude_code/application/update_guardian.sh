@@ -8,8 +8,9 @@
 # version installs and imports its server (update_startup_check.py; the test
 # suite runs in CI, not here), installs with `uv tool install --force`, and
 # relaunches the original command. The new version keeps the extras installed
-# now and their PyTorch build. Progress is written to the guardian-owned JSON
-# file consumed by the Admin UI.
+# now and their PyTorch build, or the CPU build of PyTorch when it does not
+# start with that one. Progress is written to the guardian-owned JSON file
+# consumed by the Admin UI.
 set -u
 
 if [ "$#" -lt 8 ]; then
@@ -67,9 +68,12 @@ fi
 
 epoch() { date +%s; }
 
-write_state() { # stage message error
-    local stage="$1" message="$2" error="$3"
+write_state() { # stage message error [note]
+    local stage="$1" message="$2" error="$3" note="${4:-}"
     local json="{\"stage\":\"${stage}\",\"message\":\"${message}\",\"error\":\"${error}\",\"target_version\":\"${TARGET_VERSION}\",\"updated_ts\":$(epoch)}"
+    if [ -n "$note" ]; then
+        json="${json%\}},\"note\":\"${note}\"}"
+    fi
     if [ -n "$DONE_TS" ]; then
         json="${json%\}},\"done_ts\":${DONE_TS}}"
     fi
@@ -223,39 +227,79 @@ sed -E 's/^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;[:space:]]+)\+[^;[:space:]]+/\1/' "$
 # The check runs as a process group of its own, which the time limit and an
 # interrupt (Ctrl+C in fcc-update, a closed terminal, a shutdown) end as a
 # whole, KILLing what ignores TERM. This needs no `timeout`, which a stock Mac
-# does not have.
-stopped_by=""
-trap 'stopped_by=SIGINT' INT
-trap 'stopped_by=SIGTERM' TERM
-trap 'stopped_by=SIGHUP' HUP
-set -m
-# A throwaway environment that uv builds as it builds the installed one: the
-# new version has to import its server there before it replaces this one.
-"${UV[@]}" tool run --isolated --refresh-package free-claude-code \
-    ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" --constraints "$constraints" \
-    "${SOURCE_OPTIONS[@]}" --from "${package}@${src_dir}" python "$WORK_DIR/update_startup_check.py" "$constraints" \
-    </dev/null >"$WORK_DIR/check.out" 2>"$WORK_DIR/check.err" &
-CHECK_PID=$!
-set +m
-check_deadline=$((SECONDS + CHECK_TIMEOUT))
-while [ -z "$stopped_by" ] && kill -0 "$CHECK_PID" 2>/dev/null; do
-    if [ "$CHECK_TIMEOUT" -gt 0 ] && [ "$SECONDS" -ge "$check_deadline" ]; then
+# does not have. It logs to $WORK_DIR/<name>.out and .err, and leaves its exit
+# code in check_exit, empty when it ran out of time.
+run_check() { # name
+    local log="$WORK_DIR/$1" deadline
+    stopped_by=""
+    check_exit=""
+    trap 'stopped_by=SIGINT' INT
+    trap 'stopped_by=SIGTERM' TERM
+    trap 'stopped_by=SIGHUP' HUP
+    set -m
+    # A throwaway environment that uv builds as it builds the installed one:
+    # the new version has to import its server there before it replaces this one.
+    "${UV[@]}" tool run --isolated --refresh-package free-claude-code \
+        ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" --constraints "$constraints" \
+        "${SOURCE_OPTIONS[@]}" --from "${package}@${src_dir}" python "$WORK_DIR/update_startup_check.py" "$constraints" \
+        </dev/null >"$log.out" 2>"$log.err" &
+    CHECK_PID=$!
+    set +m
+    deadline=$((SECONDS + CHECK_TIMEOUT))
+    while [ -z "$stopped_by" ] && kill -0 "$CHECK_PID" 2>/dev/null; do
+        if [ "$CHECK_TIMEOUT" -gt 0 ] && [ "$SECONDS" -ge "$deadline" ]; then
+            stop_check
+            trap - INT TERM HUP
+            return 0
+        fi
+        sleep 0.5
+    done
+    # However the loop ended, never wait for a check that still runs: only a
+    # finished check gets past this point.
+    if [ -n "$stopped_by" ] || kill -0 "$CHECK_PID" 2>/dev/null; then
         stop_check
-        fail "The new version's startup check timed out after $CHECK_TIMEOUT seconds. Nothing was installed; see $WORK_DIR/check.err"
+        fail "The update was stopped${stopped_by:+ by $stopped_by} during the new version's startup check. Nothing was installed."
     fi
-    sleep 0.5
-done
-# However the loop ended, never wait for a check that still runs: only a
-# finished check gets past this point.
-if [ -n "$stopped_by" ] || kill -0 "$CHECK_PID" 2>/dev/null; then
-    stop_check
-    fail "The update was stopped${stopped_by:+ by $stopped_by} during the new version's startup check. Nothing was installed."
+    wait "$CHECK_PID"
+    check_exit=$?
+    trap - INT TERM HUP
+}
+
+check_reason() { # how the last check ended
+    if [ -z "$check_exit" ]; then
+        printf 'timed out after %s seconds' "$CHECK_TIMEOUT"
+    else
+        printf 'failed (exit %s)' "$check_exit"
+    fi
+}
+
+run_check check
+# Local voice keeps working with the CPU build of PyTorch, which needs nothing
+# beyond what every build needs: a build that the new uv.lock cannot use gives
+# way to it. uv then finds no versions that the pins allow (the build lacks the
+# pinned PyTorch, or needs its CUDA libraries at other versions), or the check
+# finds what the pins lack. Not after another failure, such as a download: the
+# CPU build would take the GPU away for nothing. Nor after a check that ran out
+# of time: another could take as long again.
+unusable() {
+    [ -n "$check_exit" ] && [ "$check_exit" -ne 0 ] &&
+        grep -q -F -e "No solution found when resolving" -e "Not pinned by the new version's uv.lock" \
+            "$WORK_DIR/check.err" 2>/dev/null
+}
+kept_build=""
+if unusable && [ -n "$EXTRAS" ] && [ "$TORCH_BACKEND" != "cpu" ]; then
+    kept_build="${TORCH_BACKEND:+the $TORCH_BACKEND build of PyTorch}"
+    kept_build="${kept_build:-PyTorch from PyPI}"
+    kept_exit="$check_exit"
+    write_state "checking" "The new version's startup check failed with ${kept_build}; checking with the CPU build..." ""
+    SOURCE_OPTIONS=(--no-sources --torch-backend cpu)
+    run_check check-cpu
 fi
-wait "$CHECK_PID"
-check_exit=$?
-trap - INT TERM HUP
-if [ "$check_exit" -ne 0 ]; then
-    fail "The new version's startup check failed (exit $check_exit). Nothing was installed; see $WORK_DIR/check.err"
+if [ "$check_exit" != 0 ]; then
+    if [ -n "$kept_build" ]; then
+        fail "The new version's startup check failed (exit $kept_exit) with ${kept_build}, and $(check_reason) with the CPU build. Nothing was installed; see $WORK_DIR/check.err and $WORK_DIR/check-cpu.err"
+    fi
+    fail "The new version's startup check $(check_reason). Nothing was installed; see $WORK_DIR/check.err"
 fi
 
 write_state "installing" "Installing ${package} from the checked archive..." ""
@@ -272,7 +316,15 @@ refresh_macos_app
 # small check/install logs for post-mortem until the next apply wipes them.
 rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"
 
+installed="Installed version ${TARGET_VERSION}"
+note=""
+if [ -n "$kept_build" ]; then
+    installed="$installed with the CPU build of PyTorch, since its startup check failed with ${kept_build} (see $WORK_DIR/check.err)"
+    # What the Admin UI shows once FCC runs again: FCC is stopped while its
+    # update runs.
+    note="Local voice now runs on the CPU: the last update installed the CPU build of PyTorch, since the new version did not start with ${kept_build} (see $WORK_DIR/check.err). The README's Update section shows how to reinstall FCC with another build."
+fi
 DONE_TS="$(epoch)"
-write_state "done" "Installed version ${TARGET_VERSION}. Relaunching..." ""
+write_state "done" "${installed}. Relaunching..." "" "$note"
 relaunch
 exit 0

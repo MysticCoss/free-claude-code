@@ -9,7 +9,8 @@ dependencies to the archive's ``uv.lock``, checks that the new version
 installs and imports its server (``update_startup_check.py``; the test suite
 runs in CI, not here), installs with ``uv tool install --force``, and
 relaunches the original command. The new version keeps the extras installed
-now (local voice) and their PyTorch build, which this module finds for it.
+now (local voice) and their PyTorch build, which this module finds for it, or
+the CPU build of PyTorch when it does not start with that one.
 
 Ownership split (avoids any read-modify-write races):
 
@@ -200,6 +201,9 @@ class UpdateService:
             "last_check": _num_field(state, "checked_ts"),
             "check_error": _str_field(state, "check_error"),
             "last_error": _str_field(progress, "error") if failed else None,
+            # What the guardian has to say about an update that went through,
+            # such as the CPU build of PyTorch installed in place of FCC's own.
+            "last_note": _str_field(progress, "note") if stage == "done" else None,
             "last_update": _num_field(progress, "done_ts"),
             "target_version": _str_field(state, "target_version"),
         }

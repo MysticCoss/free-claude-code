@@ -33,6 +33,9 @@ SERVER_MODULES = (
 )
 # A pin in the constraints that uv exports: ``name==version``, maybe a marker.
 PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)==")
+# How the check refuses what the pins lack. The guardians look for it: a
+# PyTorch build that brings such distributions gives way to the CPU build.
+UNPINNED = "Not pinned by the new version's uv.lock"
 
 
 def main(arguments: Sequence[str] = ()) -> int:
@@ -46,8 +49,7 @@ def main(arguments: Sequence[str] = ()) -> int:
         unpinned = _unpinned(Path(arguments[0]))
         if unpinned:
             print(
-                "Not pinned by the new version's uv.lock, which may be out of date: "
-                + ", ".join(unpinned),
+                f"{UNPINNED}, which may be out of date: " + ", ".join(unpinned),
                 file=sys.stderr,
             )
             return 1

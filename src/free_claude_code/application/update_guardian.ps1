@@ -10,9 +10,10 @@
     server (update_startup_check.py; the test suite runs in CI, not here),
     installs with `uv tool install --force`, and relaunches the original
     command. The new version keeps the extras installed now (-Extras) and
-    their PyTorch build (-TorchBackend). Progress is written to -ProgressFile
-    as JSON consumed by the Admin UI (the server never writes that file; only
-    the guardian does).
+    their PyTorch build (-TorchBackend), or the CPU build of PyTorch when it
+    does not start with that one. Progress is written to -ProgressFile as JSON
+    consumed by the Admin UI (the server never writes that file; only the
+    guardian does).
 #>
 param(
     [Parameter(Mandatory = $true)][int]$WaitPid,
@@ -263,22 +264,57 @@ try {
     # one. Name the interpreter that the install below uses: left to choose,
     # uv takes a native one on Arm64 machines, and some dependencies have no
     # wheels for it.
-    $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments (@(
+    $checkCommand = @(
         "tool", "run", "--isolated", "--refresh-package", "free-claude-code",
         "--python", $PythonSpec, "--constraints", $constraints
-    ) + $sourceOptions + @(
+    )
+    $checkProgram = @(
         "--from", $spec, "python", (Join-Path $WorkDir "update_startup_check.py"), $constraints
-    )) -OutFile (Join-Path $WorkDir "check.out") -ErrFile (Join-Path $WorkDir "check.err") -TimeoutSeconds $CheckTimeoutSeconds
+    )
+    $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments (
+        $checkCommand + $sourceOptions + $checkProgram
+    ) -OutFile (Join-Path $WorkDir "check.out") -ErrFile (Join-Path $WorkDir "check.err") -TimeoutSeconds $CheckTimeoutSeconds
+    # Local voice keeps working with the CPU build of PyTorch, which needs
+    # nothing beyond what every build needs: a build that the new uv.lock cannot
+    # use gives way to it. uv then finds no versions that the pins allow (the
+    # build lacks the pinned PyTorch, or needs its CUDA libraries at other
+    # versions), or the check finds what the pins lack. Not after another
+    # failure, such as a download: the CPU build would take the GPU away for
+    # nothing. Nor after a check that ran out of time: another could take as
+    # long again.
+    $checkErr = Join-Path $WorkDir "check.err"
+    $unusable = $checkExit -ne 0 -and $checkExit -ne -99 -and (Test-Path -LiteralPath $checkErr) -and [bool](
+        Select-String -LiteralPath $checkErr -SimpleMatch -Quiet -Pattern @(
+            "No solution found when resolving", "Not pinned by the new version's uv.lock"
+        )
+    )
+    $fellBack = $unusable -and $Extras -and $TorchBackend -ne "cpu"
+    if ($fellBack) {
+        $keptBuild = if ($TorchBackend) { "the $TorchBackend build of PyTorch" } else { "PyTorch from PyPI" }
+        $keptExit = $checkExit
+        Update-ProgressFile -Stage "checking" -Message (
+            "The new version's startup check failed with $keptBuild; checking with the CPU build..."
+        )
+        $sourceOptions = @("--no-sources", "--torch-backend", "cpu")
+        $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments (
+            $checkCommand + $sourceOptions + $checkProgram
+        ) -OutFile (Join-Path $WorkDir "check-cpu.out") -ErrFile (Join-Path $WorkDir "check-cpu.err") -TimeoutSeconds $CheckTimeoutSeconds
+    }
     if ($checkExit -ne 0) {
         $reason = if ($checkExit -eq -99) {
             "timed out after $CheckTimeoutSeconds seconds"
         } else {
             "failed (exit $checkExit)"
         }
-        Update-ProgressFile -Stage "error" -Failure (
+        $failure = if ($fellBack) {
+            "The new version's startup check failed (exit $keptExit) with $keptBuild, " +
+            "and $reason with the CPU build. Nothing was installed; " +
+            "see $WorkDir\check.err and $WorkDir\check-cpu.err"
+        } else {
             "The new version's startup check $reason. Nothing was installed; " +
             "see $WorkDir\check.err"
-        )
+        }
+        Update-ProgressFile -Stage "error" -Failure $failure
         Start-Relaunch
         exit 1
     }
@@ -305,7 +341,20 @@ try {
         }
     }
 
-    Update-ProgressFile -Stage "done" -Message "Installed version $TargetVersion. Relaunching..." -Done
+    $installed = "Installed version $TargetVersion"
+    if ($fellBack) {
+        $installed += " with the CPU build of PyTorch, since its startup check failed " +
+            "with $keptBuild (see $WorkDir\check.err)"
+        # What the Admin UI shows once FCC runs again: FCC is stopped while
+        # its update runs.
+        $script:ProgressState["note"] = (
+            "Local voice now runs on the CPU: the last update installed the CPU build of " +
+            "PyTorch, since the new version did not start with $keptBuild " +
+            "(see $WorkDir\check.err). The README's Update section shows how to reinstall " +
+            "FCC with another build."
+        )
+    }
+    Update-ProgressFile -Stage "done" -Message "$installed. Relaunching..." -Done
     Start-Relaunch
     exit 0
 } catch {
