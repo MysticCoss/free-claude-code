@@ -46,7 +46,8 @@ def is_claude_desktop_request(request: Request, settings: Settings) -> bool:
     server: object = request.scope.get("server")
     if not isinstance(server, Sequence) or len(server) < 2:
         return False
-    return server[1] == settings.claude_desktop_port
+    port: object = server[1]
+    return port == settings.claude_desktop_port
 
 
 async def resolve_provider(

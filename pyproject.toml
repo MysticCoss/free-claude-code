@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "free-claude-code"
-version = "6.19.65+f2.3"
+version = "6.19.71+f1.0"
 description = "Local proxy connecting coding agents to OpenAI-compatible AI providers"
 readme = "README.md"
 license = "AGPL-3.0-only"
@@ -191,3 +191,6 @@ ignore-missing-imports = [
 
 [tool.pyrefly.errors]
 explicit-any-use = "error"
+no-any-return = "error"
+unknown-return-type = "error"
+unknown-attribute-type = "error"
