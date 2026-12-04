@@ -15,6 +15,9 @@ concurrency:
 jobs:
   version-policy:
     name: Version policy
+    # The fork has static versions and no release titles: its own rule is the
+    # Fork version policy job of release-gate.yml.
+    if: github.repository == 'Alishahryar1/free-claude-code'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
