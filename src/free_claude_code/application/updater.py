@@ -4,9 +4,12 @@ The update flow is: ``check`` (read the remote ``pyproject.toml`` version via
 raw.githubusercontent), ``apply`` (schedule a detached guardian process), and
 a full server process exit. The guardian (``update_guardian.ps1`` /
 ``update_guardian.sh``) waits for this process to exit, asserts no other FCC
-processes are running, downloads the configured branch archive, runs the
-pytest gate, installs with ``uv tool install --force``, and relaunches the
-original command.
+processes are running, downloads the configured branch archive, pins its
+dependencies to the archive's ``uv.lock``, checks that the new version
+installs and imports its server (``update_startup_check.py``; the test suite
+runs in CI, not here), installs with ``uv tool install --force``, and
+relaunches the original command. The new version keeps the extras installed
+now (local voice) and their PyTorch build, which this module finds for it.
 
 Ownership split (avoids any read-modify-write races):
 
@@ -23,11 +26,13 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from importlib.metadata import distributions
 from pathlib import Path
 
 import httpx
 from loguru import logger
 
+from free_claude_code.application.update_startup_check import DISTRIBUTION
 from free_claude_code.config.paths import (
     update_progress_path,
     update_state_path,
@@ -40,7 +45,9 @@ from free_claude_code.core.updates import (
     is_newer_version,
     parse_pyproject_python,
     parse_pyproject_version,
+    parse_receipt_extras,
     raw_pyproject_url,
+    torch_backend,
     update_capable,
 )
 from free_claude_code.core.version import package_version
@@ -50,15 +57,9 @@ CHECK_TTL_SECONDS = 300.0
 # was killed) so a crashed update run cannot block every future update.
 PROGRESS_STALE_SECONDS = 4 * 60 * 60.0
 # Guardian stages that mean an update run is still in flight.
-ACTIVE_STAGES = frozenset({"scheduled", "downloading", "testing", "installing"})
-# Environment-specific suite failures that must not block the fork's update
-# gate; they remain enforced by CI. Excluded via pytest -k so everything else
-# still has to be green before anything is installed.
-PYTEST_GATE_EXCLUDE = (
-    "not test_admin_versioned_assets_serve_packaged_files "
-    "and not test_launcher_config_composes_with_persistent_codex_config "
-    "and not test_ci_python_identity_parses_toml"
-)
+ACTIVE_STAGES = frozenset({"scheduled", "downloading", "checking", "installing"})
+# What the guardian runs, beside it in the work dir, before it installs.
+_STARTUP_CHECK = "update_startup_check.py"
 # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (win32 only, by value so the
 # module imports cleanly on every platform). DETACHED_PROCESS must NOT be
 # used here: a console-detached powershell.exe starts with no usable stdio,
@@ -160,11 +161,14 @@ class UpdateService:
         progress_path: Path | None = None,
         work_dir: Path | None = None,
         spawn: Callable[[list[str]], None] | None = None,
+        environment: Path | None = None,
     ) -> None:
         self._state_path = state_path or update_state_path()
         self._progress_path = progress_path or update_progress_path()
         self._work_dir = work_dir or update_work_dir_path()
         self._spawn = spawn or default_spawn
+        # The environment that uv tool install made for this FCC.
+        self._environment = environment or Path(sys.prefix)
 
     def snapshot(self, settings: Settings) -> JsonObject:
         """Return the Admin-facing update state without touching the network."""
@@ -307,9 +311,9 @@ class UpdateService:
             "scheduled": True,
             "from_version": current,
             "target_version": remote,
-            "message": "Update started. The server will stop, run the test "
-            "gate, install the new version, and relaunch automatically. This "
-            "can take several minutes.",
+            "message": "Update started. The server will stop, check that the "
+            "new version starts, install it, and relaunch automatically. This "
+            "usually takes a minute or two.",
         }
 
     async def prepare_cli_update(
@@ -396,6 +400,9 @@ class UpdateService:
         shutil.copyfile(source, target)
         if sys.platform != "win32":
             target.chmod(0o755)
+        shutil.copyfile(
+            Path(__file__).with_name(_STARTUP_CHECK), self._work_dir / _STARTUP_CHECK
+        )
         return target
 
     @staticmethod
@@ -443,6 +450,33 @@ class UpdateService:
         info = sys.version_info
         return f"{info.major}.{info.minor}.{info.micro}"
 
+    def _installed_extras(self) -> str:
+        """The extras uv installed this FCC with, comma-separated.
+
+        uv records them in its receipt and installs a tool again with only the
+        extras that its command names.
+        """
+
+        try:
+            text = (self._environment / "uv-receipt.toml").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        return ",".join(parse_receipt_extras(text, DISTRIBUTION))
+
+    def _installed_torch_backend(self) -> str:
+        """The PyTorch build beside this FCC, as uv's ``--torch-backend`` names it.
+
+        uv does not record the backend it installed PyTorch with, but a build
+        from a PyTorch index names it in its version. Empty for none.
+        """
+
+        environment = self._environment.resolve()
+        for found in distributions(name="torch"):
+            location = Path(str(found.locate_file(""))).resolve()
+            if location.is_relative_to(environment):
+                return torch_backend(found.version) or ""
+        return ""
+
     def _guardian_command(
         self,
         script: Path,
@@ -457,9 +491,11 @@ class UpdateService:
         archive_url = build_archive_url(
             settings.fcc_update_repo, settings.fcc_update_branch
         )
+        extras = self._installed_extras()
+        backend = self._installed_torch_backend()
         if sys.platform == "win32":
             python_spec = f"cpython-{python_version}-windows-x86_64-none"
-            return [
+            command = [
                 "powershell",
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -480,12 +516,16 @@ class UpdateService:
                 relaunch,
                 "-PythonSpec",
                 python_spec,
-                "-TestExclude",
-                PYTEST_GATE_EXCLUDE,
                 "-Cwd",
                 os.getcwd(),
             ]
-        return [
+            # PowerShell refuses an empty value for a parameter: name only these.
+            if extras:
+                command += ["-Extras", extras]
+            if backend:
+                command += ["-TorchBackend", backend]
+            return command
+        command = [
             "bash",
             str(script),
             str(wait_pid),
@@ -495,6 +535,9 @@ class UpdateService:
             str(self._progress_path),
             relaunch,
             python_version,
-            PYTEST_GATE_EXCLUDE,
             os.getcwd(),
         ]
+        if extras or backend:
+            # After the two time limits, which keep their defaults.
+            command += ["", "", extras, backend]
+        return command

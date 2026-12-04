@@ -1961,7 +1961,7 @@ async function waitForUpdateRestart(instanceId) {
 async function applyUpdate() {
   const data = state.update;
   if (state.updateBusy || !data || !data.capable || data.in_progress) return;
-  if (!window.confirm(`Update FCC ${data.current_version} → ${data.latest_version}?\n\nThe server will stop, test the new version, install it, and relaunch automatically. This can take several minutes.`)) {
+  if (!window.confirm(`Update FCC ${data.current_version} → ${data.latest_version}?\n\nThe server will stop, check that the new version starts, install it, and relaunch automatically. This usually takes a minute or two.`)) {
     return;
   }
   state.updateBusy = true;
@@ -1994,7 +1994,7 @@ async function applyUpdate() {
       return;
     }
     showMessage(
-      "Update started. The server will stop, test the new version, install it, and relaunch; this page reloads when it is back.",
+      "Update started. The server will stop, check that the new version starts, install it, and relaunch; this page reloads when it is back.",
       "ok",
     );
     await waitForUpdateRestart(instanceId);

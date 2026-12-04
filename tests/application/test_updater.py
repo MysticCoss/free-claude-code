@@ -2,7 +2,9 @@ import base64
 import json
 import os
 import re
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -14,11 +16,11 @@ from pathlib import Path
 import httpx
 import pytest
 
+from free_claude_code.application import update_startup_check
 from free_claude_code.application import updater as updater_module
 from free_claude_code.application.updater import (
     ACTIVE_STAGES,
     PROGRESS_STALE_SECONDS,
-    PYTEST_GATE_EXCLUDE,
     UpdateCheckFailedError,
     UpdateDisabledError,
     UpdateInProgressError,
@@ -42,6 +44,7 @@ def _service(tmp_path: Path, spawn: Callable[[list[str]], None]) -> UpdateServic
         progress_path=tmp_path / "progress.json",
         work_dir=tmp_path / "work",
         spawn=spawn,
+        environment=tmp_path / "fcc",
     )
 
 
@@ -111,8 +114,8 @@ def test_snapshot_reads_guardian_progress(
     progress.write_text(
         json.dumps(
             {
-                "stage": "testing",
-                "message": "Running the pytest gate",
+                "stage": "checking",
+                "message": "Checking that the new version installs and starts...",
                 "updated_ts": time.time(),
             }
         ),
@@ -122,9 +125,9 @@ def test_snapshot_reads_guardian_progress(
 
     snapshot = service.snapshot(_settings())
 
-    assert snapshot["stage"] == "testing"
+    assert snapshot["stage"] == "checking"
     assert snapshot["in_progress"] is True
-    assert snapshot["message"] == "Running the pytest gate"
+    assert snapshot["message"] == "Checking that the new version installs and starts..."
 
 
 def test_snapshot_ignores_stale_progress(
@@ -151,7 +154,7 @@ def test_snapshot_ignores_stale_progress(
 def test_snapshot_surfaces_last_error(tmp_path: Path, installed_version: str) -> None:
     progress = tmp_path / "progress.json"
     progress.write_text(
-        json.dumps({"stage": "error", "error": "pytest gate failed"}),
+        json.dumps({"stage": "error", "error": "the startup check failed"}),
         encoding="utf-8",
     )
     service = _service(tmp_path, SpawnRecorder())
@@ -159,7 +162,7 @@ def test_snapshot_surfaces_last_error(tmp_path: Path, installed_version: str) ->
     snapshot = service.snapshot(_settings())
 
     assert snapshot["in_progress"] is False
-    assert snapshot["last_error"] == "pytest gate failed"
+    assert snapshot["last_error"] == "the startup check failed"
 
 
 @pytest.mark.asyncio
@@ -271,7 +274,12 @@ async def test_apply_schedules_guardian_when_update_available(
     script = Path(command[1] if not win32 else command[command.index("-File") + 1])
     assert script.name == ("update_guardian.ps1" if win32 else "update_guardian.sh")
     assert script.read_text(encoding="utf-8").strip()
-    assert PYTEST_GATE_EXCLUDE in command
+    # The guardian checks the new version with this file before installing it.
+    check = Path(update_startup_check.__file__)
+    assert (script.parent / check.name).read_bytes() == check.read_bytes()
+    # The test suite runs in CI; no update runs it.
+    assert "-TestExclude" not in command
+    assert not [part for part in command if part.startswith("not test_")]
     assert "5.23.0" in command
     progress = service.snapshot(_settings())
     assert progress["target_version"] == "5.23.0"
@@ -334,7 +342,7 @@ async def test_apply_ignores_stale_progress_after_dead_guardian(
 ) -> None:
     progress = tmp_path / "progress.json"
     progress.write_text(
-        json.dumps({"stage": "testing", "updated_ts": time.time() - 5 * 3600}),
+        json.dumps({"stage": "checking", "updated_ts": time.time() - 5 * 3600}),
         encoding="utf-8",
     )
     spawn = SpawnRecorder()
@@ -400,7 +408,7 @@ async def test_run_auto_tick_swallows_check_failures(
 
 @pytest.mark.asyncio
 async def test_active_stages_cover_guardian_progress_windows() -> None:
-    assert {"scheduled", "downloading", "testing", "installing"} == set(ACTIVE_STAGES)
+    assert {"scheduled", "downloading", "checking", "installing"} == set(ACTIVE_STAGES)
 
 
 def test_guardian_scripts_ship_beside_the_updater_module() -> None:
@@ -412,10 +420,9 @@ def test_guardian_scripts_ship_beside_the_updater_module() -> None:
     )
     for script in (ps1, sh):
         assert "uv tool install" in script
-    # pytest collects from the working directory, so both guardians must run
-    # the gate from inside the extracted source tree, never the server's CWD.
-    assert 'cd "$src_dir"' in sh
-    assert "-WorkingDirectory $srcDir.FullName" in ps1
+        # A startup check stands where the test suite ran: CI runs the tests.
+        assert Path(update_startup_check.__file__).name in script
+        assert "pytest" not in script
     # A successful update must clean the extracted tree and archive behind it
     # (once before downloading, once after a successful install).
     assert sh.count('rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"') == 2
@@ -541,6 +548,140 @@ async def test_guardian_falls_back_to_running_python_without_exact_pin(
     assert f"{info.major}.{info.minor}.{info.micro}" in _python_arg(spawn.calls[0])
 
 
+_ARCHIVE = "https://github.com/MysticCoss/free-claude-code/archive/refs/heads/main.zip"
+
+
+def _distribution(site: Path, name: str, version: str) -> None:
+    info = site / f"{name}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8"
+    )
+
+
+def _installed_fcc(
+    environment: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    extras: tuple[str, ...] | None = None,
+    torch: str | None = None,
+) -> None:
+    """An environment of FCC as uv tool install leaves it, on ``sys.path``.
+
+    ``extras`` go into uv's receipt, which is absent for ``None``.
+    """
+
+    site = environment / "site-packages"
+    site.mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(site))
+    if extras is not None:
+        listed = ", ".join(f'"{extra}"' for extra in extras)
+        fcc = (
+            f'{{ name = "free-claude-code", extras = [{listed}], url = "{_ARCHIVE}" }}'
+        )
+        (environment / "uv-receipt.toml").write_text(
+            f"[tool]\nrequirements = [{fcc}]\n", encoding="utf-8"
+        )
+    if torch is not None:
+        _distribution(site, "torch", torch)
+
+
+def _kept(command: list[str]) -> tuple[str, str]:
+    """The extras and the PyTorch build that a guardian command names."""
+
+    if sys.platform == "win32":
+        named = dict(zip(command[6::2], command[7::2], strict=True))
+        return named.get("-Extras", ""), named.get("-TorchBackend", "")
+    # bash, the script and its eight arguments; then two empty time limits.
+    if len(command) == 10:
+        return "", ""
+    assert len(command) == 14 and command[10:12] == ["", ""], command
+    return command[12], command[13]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extras", "torch", "kept"),
+    [
+        # Local voice with the CUDA 13.0 build of PyTorch.
+        (("voice-local",), "2.14.1+cu130", ("voice-local", "cu130")),
+        (("voice-local",), "2.14.1+cpu", ("voice-local", "cpu")),
+        # A build from PyPI names no backend: the update takes PyPI's again.
+        (("voice-local",), "2.14.1", ("voice-local", "")),
+        # Nor does one built from source, whose label uv would refuse.
+        (("voice-local",), "2.14.0a0+gitabc1234", ("voice-local", "")),
+        (("a", "voice-local"), None, ("a,voice-local", "")),
+        # A plain installation.
+        ((), None, ("", "")),
+        # No receipt: not an installation of uv's.
+        (None, None, ("", "")),
+    ],
+)
+async def test_guardian_keeps_the_extras_and_pytorch_build_installed(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    extras: tuple[str, ...] | None,
+    torch: str | None,
+    kept: tuple[str, str],
+) -> None:
+    """uv installs a tool again with only the extras that its command names.
+
+    An update removed local voice: the guardian installed plain FCC.
+    """
+
+    _installed_fcc(tmp_path / "fcc", monkeypatch, extras=extras, torch=torch)
+    spawn = SpawnRecorder()
+
+    await _service(tmp_path, spawn).apply(_settings())
+
+    assert _kept(spawn.calls[0]) == kept
+
+
+@pytest.mark.asyncio
+async def test_guardian_takes_the_pytorch_build_of_this_installation_only(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PyTorch elsewhere on the path, as PYTHONPATH can add one, is not FCC's."""
+
+    _installed_fcc(tmp_path / "fcc", monkeypatch, extras=("voice-local",))
+    elsewhere = tmp_path / "elsewhere"
+    _distribution(elsewhere, "torch", "2.14.1+cu130")
+    monkeypatch.syspath_prepend(str(elsewhere))
+    spawn = SpawnRecorder()
+
+    await _service(tmp_path, spawn).apply(_settings())
+
+    assert _kept(spawn.calls[0]) == ("voice-local", "")
+
+
+@pytest.mark.asyncio
+async def test_prepare_cli_update_keeps_the_extras_and_pytorch_build(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _installed_fcc(
+        tmp_path / "fcc", monkeypatch, extras=("voice-local",), torch="2.14.1+cpu"
+    )
+    launcher = tmp_path / "launcher"
+
+    await _service(tmp_path, SpawnRecorder()).prepare_cli_update(_settings(), launcher)
+
+    text = _launcher_payload(launcher)
+    if sys.platform == "win32":
+        assert text.endswith(
+            " -Extras 'voice-local' -TorchBackend 'cpu'; exit $LASTEXITCODE"
+        )
+    else:
+        assert text.endswith(" '' '' voice-local cpu\n")
+
+
 @pytest.mark.asyncio
 async def test_prepare_cli_update_stages_foreground_launcher(
     tmp_path: Path, installed_version: str, no_network: list[str]
@@ -646,7 +787,7 @@ def test_win32_launcher_is_ascii_and_quotes_powershell_values(
         "C:\\Users\\José's 测试\\update_guardian.ps1",
         "-Cwd",
         "C:\\100%\\it's",
-        "-TestExclude",
+        "-TargetVersion",
         "-not-a-flag",
     ]
 
@@ -659,7 +800,7 @@ def test_win32_launcher_is_ascii_and_quotes_powershell_values(
     assert text.endswith("exit /b %errorlevel%\r\n")
     assert _launcher_payload(launcher) == (
         "& 'C:\\Users\\José''s 测试\\update_guardian.ps1' -Cwd 'C:\\100%\\it''s' "
-        "-TestExclude '-not-a-flag'; exit $LASTEXITCODE"
+        "-TargetVersion '-not-a-flag'; exit $LASTEXITCODE"
     )
 
 
@@ -671,8 +812,8 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
     area.mkdir()
     guardian = area / "update_guardian.ps1"
     guardian.write_text(
-        "param([string]$Cwd, [string]$TestExclude)\n"
-        'Write-Output "cwd=$Cwd|exclude=$TestExclude"\n'
+        "param([string]$Cwd, [string]$WorkDir)\n"
+        'Write-Output "cwd=$Cwd|work=$WorkDir"\n'
         "exit 7\n",
         encoding="utf-8-sig",
     )
@@ -687,8 +828,8 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
             str(guardian),
             "-Cwd",
             str(area),
-            "-TestExclude",
-            "not a and not b",
+            "-WorkDir",
+            "C:\\fcc update\\work dir",
         ],
         launcher,
     )
@@ -701,7 +842,7 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
 
     assert result.returncode == 7, result.stderr
     output = result.stdout.decode("utf-8", errors="replace")
-    assert "exclude=not a and not b" in output
+    assert "work=C:\\fcc update\\work dir" in output
     assert "cwd=" in output
 
 
@@ -730,16 +871,18 @@ exit $exit
 def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
     """``Start-Process`` joins its argument list with bare spaces.
 
-    Unquoted, the gate's ``-k`` expression reached pytest as file names: it ran
-    nothing, exited 5, and no Windows update could pass the gate.
+    Unquoted, a value holding a space reached the program as several: a test
+    expression once ran no tests at all, and a profile path would break the same
+    way.
     """
 
     area = tmp_path / "José's 测试 100% dir"
     area.mkdir()
     values = [
-        "-k",
-        PYTEST_GATE_EXCLUDE,
+        "--from",
         "free-claude-code@C:/Users/Ana Núñez/.fcc/update/source",
+        "C:\\Users\\Ana Núñez\\.fcc\\update\\update_startup_check.py",
+        "not a and not b",
         "C:\\ends with a backslash\\",
         'say "hi" \\" twice',
         "plain",
@@ -813,12 +956,32 @@ function Start-Process {
 }
 $list = Get-Content -LiteralPath $Cases -Raw -Encoding UTF8 | ConvertFrom-Json
 foreach ($case in $list) {
+    $watch = [System.Diagnostics.Stopwatch]::StartNew()
     $exit = Invoke-LoggedProcess -FilePath $Python -ProcessArguments @("-c", $case.code) `
         -OutFile (Join-Path $Area "$($case.name).out") -ErrFile (Join-Path $Area "$($case.name).err") `
-        -TimeoutSeconds $case.timeout
-    Write-Output "$($case.name)=$exit"
+        -TimeoutSeconds $case.timeout -WorkingDirectory $Area
+    Write-Output "$($case.name)=$exit $($watch.ElapsedMilliseconds)"
 }
 """
+
+# Python that runs for 20 s, or until the test makes a file named "stop".
+_UNTIL_STOPPED = (
+    "import os, time; "
+    "any(os.path.exists('stop') or time.sleep(0.1) for _ in range(200))"
+)
+
+
+def _released(path: Path) -> bool:
+    """Whether the file can go: Windows refuses while a process holds it open."""
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            path.unlink()
+            return True
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.1)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -826,12 +989,15 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
     """``Start-Process`` finds the process again by its number.
 
     The exit code of one that had ended by then was lost, so on a busy machine a
-    gate that passed at once was red: "pytest failed (exit )".
+    gate that passed at once was red: "pytest failed (exit )". A gate that runs
+    too long ends with all it started: killed alone, ``uv.exe`` left its pytest
+    running in the update tree.
     """
 
     area = tmp_path / "José's 测试 dir"
     area.mkdir()
     size = 300_000
+    child = "held = open('child.held', 'w'); " + _UNTIL_STOPPED
     sources: dict[str, tuple[str, int]] = {
         "passes": ("", 60),
         "fails": ("raise SystemExit(7)", 60),
@@ -840,10 +1006,18 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
             f"import sys; sys.stdout.write('o' * {size}); sys.stderr.write('e' * {size})",
             60,
         ),
-        "too long": ("import time; print('begun', flush=True); time.sleep(20)", 2),
+        # Like uv.exe, it starts a process that outlives a kill of its parent.
+        "too long": (
+            "import os, subprocess, sys, time; held = open('too long.held', 'w'); "
+            f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+            "any(os.path.exists('child.held') or time.sleep(0.05) for _ in range(400)); "
+            f"print('begun', flush=True); {_UNTIL_STOPPED}",
+            5,
+        ),
         "leaves a child": (
-            "import subprocess, sys; subprocess.Popen([sys.executable, '-c', "
-            "'import time; time.sleep(20)'], stdout=sys.stdout, stderr=sys.stderr); "
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {_UNTIL_STOPPED!r}], "
+            "stdout=sys.stdout, stderr=sys.stderr); "
             "print('done', flush=True); raise SystemExit(3)",
             60,
         ),
@@ -860,63 +1034,138 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
     )
     harness = tmp_path / "harness.ps1"
     harness.write_text(_LOGGED_PROCESS_HARNESS, encoding="ascii")
+    log = tmp_path / "harness.log"
 
-    begun = time.monotonic()
-    result = subprocess.run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(harness),
-            "-Guardian",
-            str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
-            "-Python",
-            sys.executable,
-            "-Area",
-            str(area),
-            "-Cases",
-            str(cases),
-        ],
-        capture_output=True,
-        timeout=120,
-    )
+    try:
+        # A file, not a pipe: a pipe would keep the test waiting for whatever a
+        # case left running, until it ended on its own.
+        with log.open("wb") as output:
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    str(harness),
+                    "-Guardian",
+                    str(Path(updater_module.__file__).with_name("update_guardian.ps1")),
+                    "-Python",
+                    sys.executable,
+                    "-Area",
+                    str(area),
+                    "-Cases",
+                    str(cases),
+                ],
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                timeout=120,
+            )
+        text = log.read_bytes().decode(errors="replace")
 
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert dict(
-        line.split("=") for line in result.stdout.decode("ascii").splitlines()
-    ) == {
-        "passes": "0",
-        "fails": "7",
-        "without limit": "5",
-        "much output": "0",
-        "too long": "-99",
-        "leaves a child": "3",
-    }
-    assert (area / "much output.out").read_bytes() == b"o" * size
-    assert (area / "much output.err").read_bytes() == b"e" * size
-    assert (area / "too long.out").read_bytes().split() == [b"begun"]
-    assert (area / "leaves a child.out").read_bytes().split() == [b"done"]
-    # Nobody waits until the last holder of the output is gone.
-    assert time.monotonic() - begun < 20
+        assert result.returncode == 0, text
+        results = [line.partition("=") for line in text.splitlines()]
+        assert {name: outcome.split()[0] for name, _, outcome in results} == {
+            "passes": "0",
+            "fails": "7",
+            "without limit": "5",
+            "much output": "0",
+            "too long": "-99",
+            "leaves a child": "3",
+        }, text
+        assert (area / "much output.out").read_bytes() == b"o" * size
+        assert (area / "much output.err").read_bytes() == b"e" * size
+        assert (area / "too long.out").read_bytes().split() == [b"begun"]
+        assert (area / "leaves a child.out").read_bytes().split() == [b"done"]
+        # Nobody waits 20 s for a process that runs too long, or for what a
+        # process leaves holding its output.
+        took = {name: int(outcome.split()[1]) for name, _, outcome in results}
+        assert took["too long"] < 15_000, text
+        assert took["leaves a child"] < 15_000, text
+        # The process that ran too long is gone, and so is the one it started.
+        assert _released(area / "too long.held")
+        assert _released(area / "child.held"), "the timeout left a child running"
+    finally:
+        (area / "stop").touch()
 
 
 _GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
+# How both guardians export the new version's uv.lock as constraints: every
+# pin, read as it is, of what the install gets with any of its extras (the
+# project itself comes from the archive).
+_LOCK_EXPORT = (
+    "--frozen --no-default-groups --all-extras --no-emit-project --no-hashes"
+    " --format requirements.txt --color never"
+)
+# The export of a stub uv: PyTorch's CUDA 13.0 build pinned for some platforms.
+_EXPORTED_LOCK = (
+    "# This file was autogenerated by uv via the following command:\n"
+    "#    uv export --frozen --all-extras\n"
+    "fastapi==0.141.1\n"
+    "    # via free-claude-code\n"
+    "pytorch-triton==3.5.0+git8d4d3ba7\n"
+    "torch==2.14.1+cu130 ; sys_platform == 'linux' or sys_platform == 'win32'\n"
+    "    # via free-claude-code\n"
+)
+# The constraints of the install: each version, whatever the PyTorch build.
+_PINS = (
+    "# This file was autogenerated by uv via the following command:\n"
+    "#    uv export --frozen --all-extras\n"
+    "fastapi==0.141.1\n"
+    "    # via free-claude-code\n"
+    "pytorch-triton==3.5.0\n"
+    "torch==2.14.1 ; sys_platform == 'linux' or sys_platform == 'win32'\n"
+    "    # via free-claude-code\n"
+)
+# What uv says when the archive has no uv.lock.
+_NO_LOCK = (
+    "Unable to find lockfile at `uv.lock`, but `--frozen` was provided. To create"
+    " a lockfile, run `uv lock` or `uv sync` without the flag."
+)
 
 
-def _win32_guardian_uv_calls(
-    tmp_path: Path, module_path: str | None = None
-) -> tuple[str, str]:
-    """Run a whole update on a local archive and return what it asks of uv."""
+def _run_win32_guardian(
+    tmp_path: Path,
+    *,
+    module_path: str | None = None,
+    check_exit: int = 0,
+    check_seconds: int = 0,
+    check_timeout: int | None = None,
+    export_exit: int = 0,
+    export_errors: tuple[str, ...] = (),
+    extras: str = "",
+    torch_backend: str = "",
+) -> tuple[int, JsonObject, list[str]]:
+    """Run a whole update on a local archive with a stub uv.
+
+    The stub's export of the lock writes ``_EXPORTED_LOCK`` and the lines
+    ``export_errors``, and exits with ``export_exit``. Its startup check takes
+    about ``check_seconds`` and exits with ``check_exit``. Returns the
+    guardian's exit code, its final state and every call to uv.
+    """
 
     archive = tmp_path / "archive.zip"
     with zipfile.ZipFile(archive, "w") as source:
         source.writestr("free-claude-code-main/pyproject.toml", "")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
     tools = tmp_path / "tools"
     tools.mkdir()
+    (tools / "exported.txt").write_text(_EXPORTED_LOCK, encoding="utf-8")
+    # ping waits a second between its echoes, in a process of its own.
+    wait = f"ping -n {check_seconds + 1} 127.0.0.1 >nul & " if check_seconds else ""
+    # No path written into the stub: cmd reads it in the OEM code page.
     (tools / "uv.cmd").write_text(
-        '@>>"%~dp0calls.txt" echo %*\n', encoding="ascii", newline="\r\n"
+        '@>>"%~dp0calls.txt" echo %*\n'
+        '@if "%1"=="export" goto export\n'
+        f'@if "%1 %2"=="tool run" ({wait}exit /b {check_exit})\n'
+        "@exit /b 0\n"
+        ":export\n"
+        '@copy /y "%~dp0exported.txt" "%~dp0..\\work\\lock.txt" >nul\n'
+        + "".join(f"@>&2 echo {line}\n" for line in export_errors)
+        + f"@exit /b {export_exit}\n",
+        encoding="ascii",
+        newline="\r\n",
     )
     script = Path(updater_module.__file__).with_name("update_guardian.ps1")
     # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
@@ -928,8 +1177,6 @@ def _win32_guardian_uv_calls(
     assert patched == 1
     guardian = tmp_path / "update_guardian.ps1"
     guardian.write_text(text, encoding="utf-8-sig")
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
     progress = tmp_path / "progress.json"
     environment = {
         **os.environ,
@@ -960,40 +1207,154 @@ def _win32_guardian_uv_calls(
             updater_module._NO_RELAUNCH_B64,
             "-PythonSpec",
             _GUARDIAN_PYTHON,
-            "-TestExclude",
-            PYTEST_GATE_EXCLUDE,
             "-Cwd",
             str(tmp_path),
+            *(
+                ["-CheckTimeoutSeconds", str(check_timeout)]
+                if check_timeout is not None
+                else []
+            ),
+            *(["-Extras", extras] if extras else []),
+            *(["-TorchBackend", torch_backend] if torch_backend else []),
         ],
         env=environment,
         capture_output=True,
         timeout=120,
     )
 
-    assert result.returncode == 0, result.stdout + result.stderr
     state = load_json_value(progress.read_text(encoding="utf-8"))
-    assert isinstance(state, dict)
-    assert state["stage"] == "done"
+    assert isinstance(state, dict), result.stdout + result.stderr
     # cmd writes in the OEM code page: a profile path may not decode as UTF-8.
     calls = (tools / "calls.txt").read_text(encoding="utf-8", errors="replace")
-    gate, install = calls.splitlines()
-    return gate, install
+    return result.returncode, state, calls.splitlines()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
-def test_win32_guardian_gates_on_the_interpreter_it_installs(tmp_path: Path) -> None:
+def test_win32_guardian_checks_on_the_interpreter_it_installs(tmp_path: Path) -> None:
     """FCC on Windows is x64, also on Arm64 machines.
 
-    Left to choose, uv ran the gate on a native interpreter there, and some
-    dependencies have no wheels for it: no update could pass the gate.
+    Left to choose, uv takes a native interpreter there, and some dependencies
+    have no wheels for it: the check would fail for a reason the install never
+    meets.
     """
 
-    gate, install = _win32_guardian_uv_calls(tmp_path)
+    exit_code, state, calls = _run_win32_guardian(tmp_path)
 
-    assert gate.startswith(f"run --python {_GUARDIAN_PYTHON} ")
-    assert " pytest " in gate
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    _export, check, install = calls
+    assert check.startswith(
+        "tool run --isolated --refresh-package free-claude-code "
+        f"--python {_GUARDIAN_PYTHON} --constraints "
+    )
+    assert "\\work\\update_startup_check.py" in check.split(" python ", 1)[1]
     assert install.startswith("tool install ")
     assert f" --python {_GUARDIAN_PYTHON} " in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_pins_the_check_and_the_install_to_the_lock(
+    tmp_path: Path,
+) -> None:
+    """CI tests the versions in uv.lock; left to resolve, uv takes the newest.
+
+    The check also gets the pins, to refuse what they leave out.
+    """
+
+    exit_code, state, calls = _run_win32_guardian(tmp_path)
+
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    work = tmp_path / "work"
+    constraints = work / "constraints.txt"
+    assert calls[0] == (
+        f"export --project {work / 'source' / 'free-claude-code-main'} {_LOCK_EXPORT}"
+        f" --output-file {work / 'lock.txt'}"
+    )
+    assert constraints.read_text(encoding="utf-8").splitlines() == _PINS.splitlines()
+    _export, check, install = calls
+    assert (
+        f" --constraints {constraints} --no-sources --from free-claude-code@" in check
+    )
+    assert check.endswith(f" {work / 'update_startup_check.py'} {constraints}")
+    assert f" --constraints {constraints} --no-sources free-claude-code@" in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_keeps_the_extras_and_pytorch_build(tmp_path: Path) -> None:
+    """uv installs a tool again with only the extras that its command names.
+
+    And the archive's source for torch, the CUDA 13.0 index, would replace the
+    PyTorch build installed: the backend that the update names goes with
+    --no-sources.
+    """
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path, extras="a,voice-local", torch_backend="cpu"
+    )
+
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    export, check, install = calls
+    assert f" {_LOCK_EXPORT} " in export
+    kept = " --no-sources --torch-backend cpu "
+    assert f"{kept}--from free-claude-code[a,voice-local]@" in check
+    assert f"{kept}free-claude-code[a,voice-local]@" in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+@pytest.mark.parametrize(
+    ("errors", "ending"),
+    [
+        (
+            ("warning: first", f"error: {_NO_LOCK}", "hint: last"),
+            f". uv says: {_NO_LOCK}",
+        ),
+        (("uv stopped",), "; see {work}\\export.err"),
+    ],
+)
+def test_win32_guardian_installs_nothing_without_a_usable_lock(
+    tmp_path: Path, errors: tuple[str, ...], ending: str
+) -> None:
+    """A lock that is missing, unreadable, or needs a newer uv: uv says which."""
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path, export_exit=2, export_errors=errors
+    )
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    assert state["error"] == (
+        "The new version's uv.lock could not be used (uv export exit 2)."
+        " Nothing was installed" + ending.format(work=tmp_path / "work")
+    )
+    assert [call.split()[0] for call in calls] == ["export"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
+    exit_code, state, calls = _run_win32_guardian(tmp_path, check_exit=3)
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    assert "startup check failed (exit 3)" in str(state["error"])
+    assert [call.split()[:2] for call in calls] == [
+        ["export", "--project"],
+        ["tool", "run"],
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> None:
+    started = time.monotonic()
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path, check_seconds=60, check_timeout=2
+    )
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    assert "startup check timed out after 2 seconds" in str(state["error"])
+    assert [call.split()[:2] for call in calls] == [
+        ["export", "--project"],
+        ["tool", "run"],
+    ]
+    # Nobody waits for the check, or for what it started, to end on its own.
+    assert time.monotonic() - started < 30
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -1019,13 +1380,78 @@ def test_win32_guardian_survives_the_module_path_of_powershell_7(
         encoding="ascii",
     )
 
-    gate, install = _win32_guardian_uv_calls(
+    exit_code, state, calls = _run_win32_guardian(
         tmp_path,
         module_path=os.pathsep.join([str(modules), os.environ.get("PSMODULEPATH", "")]),
     )
 
-    assert " pytest " in gate
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    export, check, install = calls
+    assert export.startswith("export ")
+    assert check.startswith("tool run ")
     assert install.startswith("tool install ")
+
+
+def test_guardians_export_this_lock_as_pins_that_the_check_reads(
+    tmp_path: Path,
+) -> None:
+    """Every installed guardian exports the lock of each later version this way.
+
+    A lock that uv cannot export so stops every update, and a dependency that
+    is not pinned by version (a Git or path one) fails every startup check.
+    """
+
+    uv = shutil.which("uv")
+    if uv is None:
+        pytest.skip("uv is not installed")
+    root = Path(__file__).resolve().parents[2]
+    constraints = tmp_path / "constraints.txt"
+
+    result = subprocess.run(
+        [
+            uv,
+            "export",
+            "--project",
+            str(root),
+            *_LOCK_EXPORT.split(),
+            "--output-file",
+            str(constraints),
+        ],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        encoding="utf-8",
+        timeout=120,
+    )
+
+    assert result.returncode == 0, result.stderr
+    pins = [
+        line
+        for line in constraints.read_text(encoding="utf-8").splitlines()
+        if line and not line.startswith(("#", " "))
+    ]
+    assert len(pins) > 50
+    assert [line for line in pins if not update_startup_check.PIN.match(line)] == []
+    assert not any(
+        line.lower().startswith(f"{update_startup_check.DISTRIBUTION}==")
+        for line in pins
+    )
+
+
+def test_updates_ignore_no_source_but_the_pytorch_index() -> None:
+    """Guardians install with --no-sources, from where the installers install.
+
+    The source for torch, the CUDA 13.0 index, has no macOS wheels and would
+    replace the PyTorch build installed. A source for anything else would be
+    ignored too, and its pin looked up on PyPI, where it may not be.
+    """
+
+    pyproject: dict[str, dict[str, dict[str, dict[str, object]]]] = tomllib.loads(
+        (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert set(pyproject["tool"]["uv"].get("sources", {})) <= {"torch"}
 
 
 # What the POSIX guardian calls, next to uv and the program it relaunches.
@@ -1044,6 +1470,7 @@ _POSIX_GUARDIAN_TOOLS = (
     "pgrep",
     "python3",
     "rm",
+    "sed",
     "sh",
     "sleep",
     "unzip",
@@ -1062,14 +1489,24 @@ def _run_posix_guardian(
     system: str = "Linux",
     app: bool = False,
     app_exit: int = 0,
+    check: str = "",
+    check_timeout: int | None = None,
+    export: str = "",
+    extras: str = "",
+    torch_backend: str = "",
 ) -> tuple[JsonObject, list[str], str, str]:
     """Run a whole update on a local archive with only stubs around it.
 
-    Returns the final state, every call to uv and to the app installer, the PATH
-    of the relaunched program, and the guardian's own output.
+    ``check`` and ``export`` are shell code that the stub uv runs as the startup
+    check and as the export of the lock; the export writes ``_EXPORTED_LOCK``
+    unless told otherwise. Returns the final state, every call to uv and to the
+    app installer, the PATH of the relaunched program, and the guardian's own
+    output. Fails when anything that the update started still runs after it:
+    the relaunched stub ends at once.
     """
 
-    bash = shutil.which("bash")
+    # The macOS app, opened from Finder, finds the system's bash 3.2.
+    bash = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
     if bash is None or shutil.which("curl") is None:
         pytest.skip("the guardian needs bash and curl")
     if shutil.which("unzip") is None and shutil.which("python3") is None:
@@ -1085,13 +1522,20 @@ def _run_posix_guardian(
             (tools / name).symlink_to(found)
     _executable(tools / "uname", f"echo {system}\n")
     calls = tmp_path / "calls.txt"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    exported = tmp_path / "exported lock.txt"
+    exported.write_text(_EXPORTED_LOCK, encoding="utf-8")
+    export = export or f"cat '{exported}' >'{work_dir}/lock.txt'\n"
     uv = tools / "uv" if uv_directory == "system" else home / uv_directory / "uv"
     uv.parent.mkdir(parents=True, exist_ok=True)
     _executable(
         uv,
         f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
-        f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n",
+        f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n"
+        + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check else "")
+        + f'if [ "$1" = "export" ]; then\n{export}fi\n',
     )
     _executable(
         tool_bin / "fcc-desktop",
@@ -1117,39 +1561,60 @@ def _run_posix_guardian(
         script.read_text(encoding="utf-8"),
     )
     assert patched == 1
+    # A stopped check gets one second between TERM and KILL: the tests stay short.
+    text, patched = re.subn(
+        r"^CHECK_GRACE_SECONDS=\d+$", "CHECK_GRACE_SECONDS=1", text, flags=re.MULTILINE
+    )
+    assert patched == 1
     guardian = tmp_path / "update_guardian.sh"
     guardian.write_text(text, encoding="utf-8", newline="\n")
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
     progress = tmp_path / "progress.json"
+    command = [
+        bash,
+        str(guardian),
+        "999999999",
+        archive.as_uri(),
+        "5.23.0",
+        str(work_dir),
+        str(progress),
+        base64.b64encode(str(program).encode()).decode("ascii"),
+        "3.14.9",
+        str(tmp_path),
+    ]
+    limit = "" if check_timeout is None else str(check_timeout)
+    if extras or torch_backend:
+        # As the updater passes them: after the time limits, empty for defaults.
+        command += [limit, "", extras, torch_backend]
+    elif limit:
+        command.append(limit)
 
-    result = subprocess.run(
-        [
-            bash,
-            str(guardian),
-            "999999999",
-            archive.as_uri(),
-            "5.23.0",
-            str(work_dir),
-            str(progress),
-            base64.b64encode(str(program).encode()).decode("ascii"),
-            "3.14.9",
-            PYTEST_GATE_EXCLUDE,
-            str(tmp_path),
-        ],
-        env={
-            "HOME": str(home),
-            "PATH": str(tools),
-            "UV_PYTHON_PREFERENCE": "system",
-        },
-        capture_output=True,
-        encoding="utf-8",
-        timeout=120,
-    )
+    # Every process that the update starts inherits this pipe, which reads as
+    # closed only once none of them runs any more.
+    watch, held = os.pipe()
+    with open(watch, "rb", buffering=0) as running:
+        try:
+            result = subprocess.run(
+                command,
+                env={
+                    "HOME": str(home),
+                    "PATH": str(tools),
+                    "UV_PYTHON_PREFERENCE": "system",
+                },
+                capture_output=True,
+                encoding="utf-8",
+                timeout=120,
+                # In a session of its own, as the updater starts it.
+                start_new_session=True,
+                pass_fds=(held,),
+            )
+        finally:
+            os.close(held)
+        deadline = time.monotonic() + 30
+        while not relaunched.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        ended = select.select([running], [], [], 10)[0]
 
-    deadline = time.monotonic() + 30
-    while not relaunched.exists() and time.monotonic() < deadline:
-        time.sleep(0.05)
+    assert ended, "the update left a process running"
     state = load_json_value(progress.read_text(encoding="utf-8"))
     assert isinstance(state, dict)
     made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
@@ -1173,13 +1638,17 @@ def test_posix_guardian_finds_uv_without_a_login_shell(
     state, calls, path, output = _run_posix_guardian(tmp_path, uv_directory=directory)
 
     assert state["stage"] == "done", output
-    gate, install = calls
-    assert gate.startswith("uv run --project ")
+    export, check, install = calls
+    assert check.startswith(
+        "uv tool run --isolated --refresh-package free-claude-code "
+        "--python 3.14.9 --constraints "
+    )
+    assert "/work/update_startup_check.py " in check.split(" python ", 1)[1]
     assert install.startswith("uv tool install --force ")
-    assert "--managed-python" not in gate + install
-    assert gate.endswith("(preference)") and install.endswith("(preference)")
+    assert "--managed-python" not in check + install
+    assert all(call.endswith("(preference)") for call in (export, check, install))
     # Only the update looks further, and only where uv is: whatever else is
-    # installed there would join the gate. FCC comes back with the PATH it had.
+    # installed there would join the update. FCC comes back with the PATH it had.
     assert path == str(tmp_path / "system")
     searched = (tmp_path / "path of uv.txt").read_text(encoding="utf-8")
     added = (
@@ -1224,7 +1693,7 @@ def test_posix_guardian_repairs_an_installed_macos_app(
         "fcc-desktop --refresh-macos-app" in calls,
         len(calls),
         "not refreshed" in output,
-    ) == (refreshed, 4 if refreshed else 2, False)
+    ) == (refreshed, 5 if refreshed else 3, False)
 
 
 @_POSIX_ONLY
@@ -1237,11 +1706,14 @@ def test_posix_guardian_uses_only_managed_pythons_on_macos(tmp_path: Path) -> No
     state, calls, _path, output = _run_posix_guardian(tmp_path, system="Darwin")
 
     assert state["stage"] == "done", output
-    gate, install = calls
-    assert gate.startswith("uv run --managed-python --project ")
+    export, check, install = calls
+    assert check.startswith(
+        "uv tool run --isolated --refresh-package free-claude-code "
+        "--managed-python --python 3.14.9 --constraints "
+    )
     assert install.startswith("uv tool install --force ")
     assert " --managed-python --python 3.14.9 " in install
-    assert "(preference)" not in gate + install
+    assert "(preference)" not in export + check + install
 
 
 @_POSIX_ONLY
@@ -1257,3 +1729,165 @@ def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
     assert "the macOS app was not refreshed (exit 3)" in output
     assert (tmp_path / "work/app.out").read_text(encoding="utf-8") == "from the app\n"
     assert path
+
+
+@_POSIX_ONLY
+def test_posix_guardian_pins_the_check_and_the_install_to_the_lock(
+    tmp_path: Path,
+) -> None:
+    """CI tests the versions in uv.lock; left to resolve, uv takes the newest.
+
+    The check also gets the pins, to refuse what they leave out.
+    """
+
+    state, calls, _path, output = _run_posix_guardian(tmp_path)
+
+    assert state["stage"] == "done", output
+    work = tmp_path / "work"
+    constraints = work / "constraints.txt"
+    assert calls[0] == (
+        f"uv export --project {work}/source/free-claude-code-main {_LOCK_EXPORT}"
+        f" --output-file {work}/lock.txt (preference)"
+    )
+    assert constraints.read_text(encoding="utf-8") == _PINS
+    _export, check, install = calls
+    assert (
+        f" --constraints {constraints} --no-sources --from free-claude-code@" in check
+    )
+    assert check.endswith(f" {work}/update_startup_check.py {constraints} (preference)")
+    assert f" --constraints {constraints} --no-sources free-claude-code@" in install
+
+
+@_POSIX_ONLY
+def test_posix_guardian_keeps_the_extras_and_pytorch_build(tmp_path: Path) -> None:
+    """uv installs a tool again with only the extras that its command names.
+
+    And the archive's source for torch, the CUDA 13.0 index, has no macOS
+    wheels: the backend that the update names goes with --no-sources.
+    """
+
+    state, calls, _path, output = _run_posix_guardian(
+        tmp_path, system="Darwin", extras="a,voice-local", torch_backend="cpu"
+    )
+
+    assert state["stage"] == "done", output
+    export, check, install = calls
+    assert f" {_LOCK_EXPORT} " in export
+    kept = " --no-sources --torch-backend cpu "
+    assert f"{kept}--from free-claude-code[a,voice-local]@" in check
+    assert f"{kept}free-claude-code[a,voice-local]@" in install
+    assert "installing: Installing free-claude-code[a,voice-local] from " in output
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("stderr", "ending"),
+    [
+        (f"warning: first\nerror: {_NO_LOCK}\nhint: last\n", f". uv says: {_NO_LOCK}"),
+        (
+            # Quotes, backslashes and control characters would break the JSON.
+            'error: The "uv.lock" at C:\\x\\y is bad\t\x1b.\n',
+            ". uv says: The uv.lock at C:xy is bad.",
+        ),
+        # Nor is the last line lost without a newline.
+        ("error: Required uv version `>=9`", ". uv says: Required uv version `>=9`"),
+        ("uv stopped\n", "; see {work}/export.err"),
+    ],
+)
+def test_posix_guardian_installs_nothing_without_a_usable_lock(
+    tmp_path: Path, stderr: str, ending: str
+) -> None:
+    """A lock that is missing, unreadable, or needs a newer uv: uv says which."""
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, export=f"printf '%s' '{stderr}' >&2\nexit 2\n"
+    )
+
+    assert state["stage"] == "error", output
+    assert state["error"] == (
+        "The new version's uv.lock could not be used (uv export exit 2)."
+        " Nothing was installed" + ending.format(work=tmp_path / "work")
+    )
+    assert len(calls) == 1 and calls[0].startswith("uv export "), calls
+    assert path == str(tmp_path / "system")
+
+
+@_POSIX_ONLY
+def test_posix_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
+    state, calls, path, output = _run_posix_guardian(tmp_path, check="exit 3\n")
+
+    assert state["stage"] == "error", output
+    assert "startup check failed (exit 3)" in str(state["error"])
+    assert len(calls) == 2, calls
+    assert path == str(tmp_path / "system")
+
+
+def _stuck_check(ready: Path, then: str = "") -> str:
+    """Shell code for a startup check that would run for a minute.
+
+    It starts a process that ignores TERM, as one that is slow to clean up does,
+    and runs ``then`` once that process has written its PID to ``ready``.
+    """
+
+    return (
+        f"sh -c 'trap \"\" TERM; echo $$ >\"$0\"; exec sleep 60' '{ready}' &\n"
+        f"until [ -s '{ready}' ]; do sleep 0.1; done\n"
+        f"{then}exec sleep 60\n"
+    )
+
+
+@_POSIX_ONLY
+def test_posix_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> None:
+    """A stock Mac has no `timeout`; the guardian keeps the time itself.
+
+    All of the check ends, even what ignores TERM: it would go on using the
+    update folder.
+    """
+
+    ready = tmp_path / "ready"
+    started = time.monotonic()
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path, check=_stuck_check(ready), check_timeout=2
+    )
+
+    assert state["stage"] == "error", output
+    assert "startup check timed out after 2 seconds" in str(state["error"])
+    assert ready.read_text(encoding="utf-8").strip()
+    assert len(calls) == 2, calls
+    assert path == str(tmp_path / "system")
+    # Not after the minute that the check would have taken.
+    assert time.monotonic() - started < 30
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("stop", ["INT", "TERM", "HUP"])
+def test_posix_guardian_ends_its_check_when_it_is_stopped(
+    tmp_path: Path, stop: str
+) -> None:
+    """Ctrl+C in fcc-update, a closed terminal, a shutdown.
+
+    The signal reaches the guardian's process group, not the check's own:
+    without the guardian, the check would go on in the update folder.
+    """
+
+    # Nor can the guardian catch a signal that it starts with ignored. An FCC
+    # that an update relaunched ignores SIGINT and SIGHUP, and so does an older
+    # guardian's test gate that runs these tests.
+    if signal.getsignal(signal.Signals[f"SIG{stop}"]) is signal.SIG_IGN:
+        pytest.skip(f"SIG{stop} is ignored here")
+    ready = tmp_path / "ready"
+    started = time.monotonic()
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path,
+        # As a terminal does, to the process group that the guardian leads.
+        check=_stuck_check(ready, f'kill -s {stop} -- "-$PPID"\n'),
+    )
+
+    assert state["stage"] == "error", output
+    assert f"stopped by SIG{stop} " in str(state["error"])
+    assert ready.read_text(encoding="utf-8").strip()
+    assert len(calls) == 2, calls
+    assert path == str(tmp_path / "system")
+    assert time.monotonic() - started < 30

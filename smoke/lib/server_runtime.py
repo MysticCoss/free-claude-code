@@ -37,17 +37,18 @@ def server_environment(
         yield child_env
     finally:
         # Windows can release child database/lock handles just after taskkill
-        # returns. Retry only that sharing violation, never hide cleanup failure.
+        # returns, and a file that a scanner still holds can stay listed until
+        # it lets go. Retry only that sharing violation (32) and the directory
+        # left not empty (145); never hide cleanup failure.
         deadline = time.monotonic() + 5
         while True:
             try:
                 directory.cleanup()
                 break
-            except PermissionError as error:
-                if (
-                    getattr(error, "winerror", None) != 32
-                    or time.monotonic() >= deadline
-                ):
+            except OSError as error:
+                # object, not Any: only Windows declares winerror.
+                winerror: object = getattr(error, "winerror", None)
+                if winerror not in (32, 145) or time.monotonic() >= deadline:
                     raise
                 time.sleep(0.05)
 

@@ -4,6 +4,8 @@ from free_claude_code.core.updates import (
     fork_revision_tuple,
     is_newer_version,
     parse_pyproject_python,
+    parse_receipt_extras,
+    torch_backend,
     version_tuple,
 )
 
@@ -68,3 +70,68 @@ def test_is_newer_version_with_fork_revision(
 )
 def test_parse_pyproject_python(text: str, expected: str | None) -> None:
     assert parse_pyproject_python(text) == expected
+
+
+def _receipt(*requirements: str) -> str:
+    return f"[tool]\nrequirements = [{', '.join(requirements)}]\n"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # As uv writes it, with the names normalised.
+        (
+            _receipt(
+                '{ name = "free-claude-code", extras = ["voice-local"],'
+                ' directory = "C:/fcc/work/source/free-claude-code-main" }'
+            ),
+            ("voice-local",),
+        ),
+        # Each once, in order, however the distribution's name is spelled.
+        (
+            _receipt('{ name = "Free_Claude.Code", extras = ["b", "a", "b"] }'),
+            ("a", "b"),
+        ),
+        # Another tool's extras.
+        (
+            _receipt(
+                '{ name = "other", extras = ["x"] }', '{ name = "free-claude-code" }'
+            ),
+            (),
+        ),
+        (_receipt('{ name = "free-claude-code", extras = "voice-local" }'), ()),
+        # Names that would break the package spec that the guardians build.
+        (
+            _receipt(
+                '{ name = "free-claude-code",'
+                ' extras = ["ok", "a]b", "c,d", "-e", " ", "", 1] }'
+            ),
+            ("ok",),
+        ),
+        ("[tool]\nrequirements = 3\n", ()),
+        ('tool = "x"\n', ()),
+        ("not toml [", ()),
+    ],
+)
+def test_parse_receipt_extras(text: str, expected: tuple[str, ...]) -> None:
+    assert parse_receipt_extras(text, "free-claude-code") == expected
+
+
+@pytest.mark.parametrize(
+    ("version", "expected"),
+    [
+        ("2.14.1+cu130", "cu130"),
+        ("2.14.1+cpu", "cpu"),
+        ("2.7.0+rocm6.3", "rocm6.3"),
+        ("2.7.0+xpu", "xpu"),
+        # From PyPI.
+        ("2.14.1", None),
+        # Labels that name no backend.
+        ("2.14.1+f1.0", None),
+        ("2.14.1+cu130.post1", None),
+        ("2.14.1+", None),
+        ("2.14.1+cpu+cu130", None),
+    ],
+)
+def test_torch_backend(version: str, expected: str | None) -> None:
+    assert torch_backend(version) == expected
