@@ -18,7 +18,7 @@ if [ "${GITHUB_ACTIONS:-}" != true ] || [ "${RUNNER_ENVIRONMENT:-}" != github-ho
     echo "This script only runs on a GitHub-hosted runner." >&2
     exit 2
 fi
-need() { for name in "$@"; do [ -n "${!name:-}" ] || { echo "$name is not set" >&2; exit 2; }; done; }
+need() { for name in "$@"; do eval "value=\"\${$name:-}\""; [ -n "$value" ] || { echo "$name is not set" >&2; exit 2; }; done; } # bash 3.2
 need E2E_REPO E2E_BRANCH E2E_TARGET E2E_PYTHON
 [ "$SCENARIO" = app-published ] && need E2E_PUBLISHED_REPO E2E_PUBLISHED_REF E2E_PUBLISHED_VERSION E2E_PUBLISHED_PYTHON
 
