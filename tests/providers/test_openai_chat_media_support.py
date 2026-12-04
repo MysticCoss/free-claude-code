@@ -6,10 +6,10 @@ import httpx2
 import openai
 import pytest
 
-from free_claude_code.core.json_types import JsonObject
-from free_claude_code.core.openai_chat import ChatToolResultImages
 from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.model_capabilities import ModelInputModality
+from free_claude_code.core.openai_chat import ChatToolResultImages
 from free_claude_code.providers.openai_chat.media_support import (
     TextOnlyModels,
     declares_no_image_input,
