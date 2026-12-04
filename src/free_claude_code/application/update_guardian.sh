@@ -7,12 +7,13 @@
 # archive, pins its dependencies to the archive's uv.lock, checks that the new
 # version installs and imports its server (update_startup_check.py; the test
 # suite runs in CI, not here), installs with `uv tool install --force`, and
-# relaunches the original command. Progress is written to the guardian-owned
-# JSON file consumed by the Admin UI.
+# relaunches the original command. The new version keeps the extras installed
+# now and their PyTorch build. Progress is written to the guardian-owned JSON
+# file consumed by the Admin UI.
 set -u
 
 if [ "$#" -lt 8 ]; then
-    echo "usage: $0 <wait-pid> <archive-url> <target-version> <work-dir> <progress-file> <relaunch-b64> <python-spec> <cwd> [check-timeout] [wait-timeout]" >&2
+    echo "usage: $0 <wait-pid> <archive-url> <target-version> <work-dir> <progress-file> <relaunch-b64> <python-spec> <cwd> [check-timeout] [wait-timeout] [extras] [torch-backend]" >&2
     exit 2
 fi
 
@@ -26,6 +27,10 @@ PYTHON_SPEC="$7"
 CWD="$8"
 CHECK_TIMEOUT="${9:-900}"
 WAIT_PID_TIMEOUT="${10:-120}"
+# The extras installed now, comma-separated as in free-claude-code[voice-local],
+# and their PyTorch build as uv's --torch-backend names it (cpu, cu130).
+EXTRAS="${11:-}"
+TORCH_BACKEND="${12:-}"
 # How long a startup check that is stopped has to end after TERM, before KILL.
 CHECK_GRACE_SECONDS=5
 
@@ -175,14 +180,23 @@ src_dir="$(find "$WORK_DIR/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -n "$src_dir" ] || fail "The update archive did not contain a source directory."
 
 write_state "checking" "Checking that the new version installs and starts..." ""
+# uv installs a tool with only the extras that its command names.
+package="free-claude-code${EXTRAS:+[$EXTRAS]}"
+# Dependencies come from where the installers take them (PyPI, and for PyTorch
+# the index of the torch backend), not from the [tool.uv.sources] of the
+# archive: its PyTorch index (CUDA 13.0) has no macOS wheels, and it would
+# replace the PyTorch build installed now.
+SOURCE_OPTIONS=(--no-sources)
+[ -z "$TORCH_BACKEND" ] || SOURCE_OPTIONS+=(--torch-backend "$TORCH_BACKEND")
 # Pin every dependency to the version in the new version's uv.lock, which CI
 # tested: left to resolve, uv takes the newest of each. Read as it is, so that
 # a mirror set for uv cannot make it look out of date; the check below refuses a
 # lock that leaves something unpinned. A lock that is missing or unreadable, or
 # needs a newer uv, stops the update here.
+lock="$WORK_DIR/lock.txt"
 constraints="$WORK_DIR/constraints.txt"
-"${UV[@]}" export --project "$src_dir" --frozen --no-default-groups --no-emit-project \
-    --no-hashes --format requirements.txt --color never --output-file "$constraints" \
+"${UV[@]}" export --project "$src_dir" --frozen --no-default-groups --all-extras --no-emit-project \
+    --no-hashes --format requirements.txt --color never --output-file "$lock" \
     </dev/null >"$WORK_DIR/export.out" 2>"$WORK_DIR/export.err"
 export_exit=$?
 if [ "$export_exit" -ne 0 ]; then
@@ -201,6 +215,11 @@ if [ "$export_exit" -ne 0 ]; then
     fi
     fail "The new version's uv.lock could not be used (uv export exit $export_exit). Nothing was installed$reason"
 fi
+# The PyTorch build comes from the options above, not from the lock: each pin
+# keeps its version without its local label (torch==2.14.1+cu130 becomes
+# torch==2.14.1, which every build of 2.14.1 meets).
+sed -E 's/^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;[:space:]]+)\+[^;[:space:]]+/\1/' "$lock" >"$constraints" ||
+    fail "The pins of the new version's uv.lock could not be written to $constraints. Nothing was installed."
 # The check runs as a process group of its own, which the time limit and an
 # interrupt (Ctrl+C in fcc-update, a closed terminal, a shutdown) end as a
 # whole, KILLing what ignores TERM. This needs no `timeout`, which a stock Mac
@@ -214,7 +233,7 @@ set -m
 # new version has to import its server there before it replaces this one.
 "${UV[@]}" tool run --isolated --refresh-package free-claude-code \
     ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" --constraints "$constraints" \
-    --from "free-claude-code@${src_dir}" python "$WORK_DIR/update_startup_check.py" "$constraints" \
+    "${SOURCE_OPTIONS[@]}" --from "${package}@${src_dir}" python "$WORK_DIR/update_startup_check.py" "$constraints" \
     </dev/null >"$WORK_DIR/check.out" 2>"$WORK_DIR/check.err" &
 CHECK_PID=$!
 set +m
@@ -239,10 +258,10 @@ if [ "$check_exit" -ne 0 ]; then
     fail "The new version's startup check failed (exit $check_exit). Nothing was installed; see $WORK_DIR/check.err"
 fi
 
-write_state "installing" "Installing free-claude-code from the checked archive..." ""
+write_state "installing" "Installing ${package} from the checked archive..." ""
 "${UV[@]}" tool install --force --refresh-package free-claude-code \
     ${MANAGED_PYTHON[@]+"${MANAGED_PYTHON[@]}"} --python "$PYTHON_SPEC" --constraints "$constraints" \
-    "free-claude-code@${src_dir}" >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
+    "${SOURCE_OPTIONS[@]}" "${package}@${src_dir}" >"$WORK_DIR/install.out" 2>"$WORK_DIR/install.err"
 install_exit=$?
 if [ "$install_exit" -ne 0 ]; then
     fail "uv tool install failed (exit $install_exit); the previous version is still installed. See $WORK_DIR/install.err"

@@ -9,8 +9,10 @@
     archive's uv.lock, checks that the new version installs and imports its
     server (update_startup_check.py; the test suite runs in CI, not here),
     installs with `uv tool install --force`, and relaunches the original
-    command. Progress is written to -ProgressFile as JSON consumed by the
-    Admin UI (the server never writes that file; only the guardian does).
+    command. The new version keeps the extras installed now (-Extras) and
+    their PyTorch build (-TorchBackend). Progress is written to -ProgressFile
+    as JSON consumed by the Admin UI (the server never writes that file; only
+    the guardian does).
 #>
 param(
     [Parameter(Mandatory = $true)][int]$WaitPid,
@@ -21,6 +23,10 @@ param(
     [Parameter(Mandatory = $true)][string]$RelaunchB64,
     [Parameter(Mandatory = $true)][string]$PythonSpec,
     [Parameter(Mandatory = $true)][string]$Cwd,
+    # Comma-separated, as in free-claude-code[voice-local].
+    [string]$Extras = "",
+    # As uv's --torch-backend names it: cpu, cu130.
+    [string]$TorchBackend = "",
     [int]$CheckTimeoutSeconds = 900,
     [int]$WaitPidTimeoutSeconds = 120
 )
@@ -212,18 +218,27 @@ try {
     }
 
     Update-ProgressFile -Stage "checking" -Message "Checking that the new version installs and starts..."
-    $spec = "free-claude-code@$($srcDir.FullName.Replace('\', '/'))"
+    # uv installs a tool with only the extras that its command names.
+    $package = if ($Extras) { "free-claude-code[$Extras]" } else { "free-claude-code" }
+    $spec = "$package@$($srcDir.FullName.Replace('\', '/'))"
+    # Dependencies come from where the installers take them (PyPI, and for
+    # PyTorch the index of -TorchBackend), not from the [tool.uv.sources] of the
+    # archive: its PyTorch index (CUDA 13.0) has no macOS wheels, and it would
+    # replace the PyTorch build installed now.
+    $sourceOptions = @("--no-sources")
+    if ($TorchBackend) { $sourceOptions += @("--torch-backend", $TorchBackend) }
     # Pin every dependency to the version in the new version's uv.lock, which
     # CI tested: left to resolve, uv takes the newest of each. Read as it is,
     # so that a mirror set for uv cannot make it look out of date; the check
     # below refuses a lock that leaves something unpinned. A lock that is
     # missing or unreadable, or needs a newer uv, stops the update here.
+    $lock = Join-Path $WorkDir "lock.txt"
     $constraints = Join-Path $WorkDir "constraints.txt"
     $exportErr = Join-Path $WorkDir "export.err"
     $exportExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
         "export", "--project", $srcDir.FullName, "--frozen", "--no-default-groups",
-        "--no-emit-project", "--no-hashes", "--format", "requirements.txt",
-        "--color", "never", "--output-file", $constraints
+        "--all-extras", "--no-emit-project", "--no-hashes", "--format", "requirements.txt",
+        "--color", "never", "--output-file", $lock
     ) -OutFile (Join-Path $WorkDir "export.out") -ErrFile $exportErr
     if ($exportExit -ne 0) {
         $reason = [System.IO.File]::ReadAllLines($exportErr, [System.Text.Encoding]::UTF8) |
@@ -237,16 +252,23 @@ try {
         Start-Relaunch
         exit 1
     }
+    # The PyTorch build comes from the options above, not from the lock: each
+    # pin keeps its version without its local label (torch==2.14.1+cu130 becomes
+    # torch==2.14.1, which every build of 2.14.1 meets).
+    $pins = @([System.IO.File]::ReadAllLines($lock, [System.Text.Encoding]::UTF8) |
+        ForEach-Object { $_ -replace '^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;\s]+)\+[^;\s]+', '$1' })
+    [System.IO.File]::WriteAllLines($constraints, [string[]]$pins, (New-Object System.Text.UTF8Encoding($false)))
     # A throwaway environment that uv builds as it builds the installed one:
     # the new version has to import its server there before it replaces this
     # one. Name the interpreter that the install below uses: left to choose,
     # uv takes a native one on Arm64 machines, and some dependencies have no
     # wheels for it.
-    $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
+    $checkExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments (@(
         "tool", "run", "--isolated", "--refresh-package", "free-claude-code",
-        "--python", $PythonSpec, "--constraints", $constraints, "--from", $spec,
-        "python", (Join-Path $WorkDir "update_startup_check.py"), $constraints
-    ) -OutFile (Join-Path $WorkDir "check.out") -ErrFile (Join-Path $WorkDir "check.err") -TimeoutSeconds $CheckTimeoutSeconds
+        "--python", $PythonSpec, "--constraints", $constraints
+    ) + $sourceOptions + @(
+        "--from", $spec, "python", (Join-Path $WorkDir "update_startup_check.py"), $constraints
+    )) -OutFile (Join-Path $WorkDir "check.out") -ErrFile (Join-Path $WorkDir "check.err") -TimeoutSeconds $CheckTimeoutSeconds
     if ($checkExit -ne 0) {
         $reason = if ($checkExit -eq -99) {
             "timed out after $CheckTimeoutSeconds seconds"
@@ -261,11 +283,11 @@ try {
         exit 1
     }
 
-    Update-ProgressFile -Stage "installing" -Message "Installing free-claude-code from the checked archive..."
-    $installExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments @(
+    Update-ProgressFile -Stage "installing" -Message "Installing $package from the checked archive..."
+    $installExit = Invoke-LoggedProcess -FilePath $uv -ProcessArguments (@(
         "tool", "install", "--force", "--refresh-package", "free-claude-code",
-        "--python", $PythonSpec, "--constraints", $constraints, $spec
-    ) -OutFile (Join-Path $WorkDir "install.out") -ErrFile (Join-Path $WorkDir "install.err")
+        "--python", $PythonSpec, "--constraints", $constraints
+    ) + $sourceOptions + @($spec)) -OutFile (Join-Path $WorkDir "install.out") -ErrFile (Join-Path $WorkDir "install.err")
     if ($installExit -ne 0) {
         Update-ProgressFile -Stage "error" -Failure (
             "uv tool install failed (exit $installExit); the previous version is " +

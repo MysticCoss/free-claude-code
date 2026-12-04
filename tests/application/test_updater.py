@@ -44,6 +44,7 @@ def _service(tmp_path: Path, spawn: Callable[[list[str]], None]) -> UpdateServic
         progress_path=tmp_path / "progress.json",
         work_dir=tmp_path / "work",
         spawn=spawn,
+        environment=tmp_path / "fcc",
     )
 
 
@@ -547,6 +548,140 @@ async def test_guardian_falls_back_to_running_python_without_exact_pin(
     assert f"{info.major}.{info.minor}.{info.micro}" in _python_arg(spawn.calls[0])
 
 
+_ARCHIVE = "https://github.com/MysticCoss/free-claude-code/archive/refs/heads/main.zip"
+
+
+def _distribution(site: Path, name: str, version: str) -> None:
+    info = site / f"{name}-{version}.dist-info"
+    info.mkdir(parents=True)
+    (info / "METADATA").write_text(
+        f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8"
+    )
+
+
+def _installed_fcc(
+    environment: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    extras: tuple[str, ...] | None = None,
+    torch: str | None = None,
+) -> None:
+    """An environment of FCC as uv tool install leaves it, on ``sys.path``.
+
+    ``extras`` go into uv's receipt, which is absent for ``None``.
+    """
+
+    site = environment / "site-packages"
+    site.mkdir(parents=True)
+    monkeypatch.syspath_prepend(str(site))
+    if extras is not None:
+        listed = ", ".join(f'"{extra}"' for extra in extras)
+        fcc = (
+            f'{{ name = "free-claude-code", extras = [{listed}], url = "{_ARCHIVE}" }}'
+        )
+        (environment / "uv-receipt.toml").write_text(
+            f"[tool]\nrequirements = [{fcc}]\n", encoding="utf-8"
+        )
+    if torch is not None:
+        _distribution(site, "torch", torch)
+
+
+def _kept(command: list[str]) -> tuple[str, str]:
+    """The extras and the PyTorch build that a guardian command names."""
+
+    if sys.platform == "win32":
+        named = dict(zip(command[6::2], command[7::2], strict=True))
+        return named.get("-Extras", ""), named.get("-TorchBackend", "")
+    # bash, the script and its eight arguments; then two empty time limits.
+    if len(command) == 10:
+        return "", ""
+    assert len(command) == 14 and command[10:12] == ["", ""], command
+    return command[12], command[13]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("extras", "torch", "kept"),
+    [
+        # Local voice with the CUDA 13.0 build of PyTorch.
+        (("voice-local",), "2.14.1+cu130", ("voice-local", "cu130")),
+        (("voice-local",), "2.14.1+cpu", ("voice-local", "cpu")),
+        # A build from PyPI names no backend: the update takes PyPI's again.
+        (("voice-local",), "2.14.1", ("voice-local", "")),
+        # Nor does one built from source, whose label uv would refuse.
+        (("voice-local",), "2.14.0a0+gitabc1234", ("voice-local", "")),
+        (("a", "voice-local"), None, ("a,voice-local", "")),
+        # A plain installation.
+        ((), None, ("", "")),
+        # No receipt: not an installation of uv's.
+        (None, None, ("", "")),
+    ],
+)
+async def test_guardian_keeps_the_extras_and_pytorch_build_installed(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    extras: tuple[str, ...] | None,
+    torch: str | None,
+    kept: tuple[str, str],
+) -> None:
+    """uv installs a tool again with only the extras that its command names.
+
+    An update removed local voice: the guardian installed plain FCC.
+    """
+
+    _installed_fcc(tmp_path / "fcc", monkeypatch, extras=extras, torch=torch)
+    spawn = SpawnRecorder()
+
+    await _service(tmp_path, spawn).apply(_settings())
+
+    assert _kept(spawn.calls[0]) == kept
+
+
+@pytest.mark.asyncio
+async def test_guardian_takes_the_pytorch_build_of_this_installation_only(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A PyTorch elsewhere on the path, as PYTHONPATH can add one, is not FCC's."""
+
+    _installed_fcc(tmp_path / "fcc", monkeypatch, extras=("voice-local",))
+    elsewhere = tmp_path / "elsewhere"
+    _distribution(elsewhere, "torch", "2.14.1+cu130")
+    monkeypatch.syspath_prepend(str(elsewhere))
+    spawn = SpawnRecorder()
+
+    await _service(tmp_path, spawn).apply(_settings())
+
+    assert _kept(spawn.calls[0]) == ("voice-local", "")
+
+
+@pytest.mark.asyncio
+async def test_prepare_cli_update_keeps_the_extras_and_pytorch_build(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _installed_fcc(
+        tmp_path / "fcc", monkeypatch, extras=("voice-local",), torch="2.14.1+cpu"
+    )
+    launcher = tmp_path / "launcher"
+
+    await _service(tmp_path, SpawnRecorder()).prepare_cli_update(_settings(), launcher)
+
+    text = _launcher_payload(launcher)
+    if sys.platform == "win32":
+        assert text.endswith(
+            " -Extras 'voice-local' -TorchBackend 'cpu'; exit $LASTEXITCODE"
+        )
+    else:
+        assert text.endswith(" '' '' voice-local cpu\n")
+
+
 @pytest.mark.asyncio
 async def test_prepare_cli_update_stages_foreground_launcher(
     tmp_path: Path, installed_version: str, no_network: list[str]
@@ -956,11 +1091,31 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
 
 _GUARDIAN_PYTHON = "cpython-3.14.9-windows-x86_64-none"
 # How both guardians export the new version's uv.lock as constraints: every
-# pin, read as it is, of what the install gets (the project itself comes from
-# the archive).
+# pin, read as it is, of what the install gets with any of its extras (the
+# project itself comes from the archive).
 _LOCK_EXPORT = (
-    "--frozen --no-default-groups --no-emit-project --no-hashes"
+    "--frozen --no-default-groups --all-extras --no-emit-project --no-hashes"
     " --format requirements.txt --color never"
+)
+# The export of a stub uv: PyTorch's CUDA 13.0 build pinned for some platforms.
+_EXPORTED_LOCK = (
+    "# This file was autogenerated by uv via the following command:\n"
+    "#    uv export --frozen --all-extras\n"
+    "fastapi==0.141.1\n"
+    "    # via free-claude-code\n"
+    "pytorch-triton==3.5.0+git8d4d3ba7\n"
+    "torch==2.14.1+cu130 ; sys_platform == 'linux' or sys_platform == 'win32'\n"
+    "    # via free-claude-code\n"
+)
+# The constraints of the install: each version, whatever the PyTorch build.
+_PINS = (
+    "# This file was autogenerated by uv via the following command:\n"
+    "#    uv export --frozen --all-extras\n"
+    "fastapi==0.141.1\n"
+    "    # via free-claude-code\n"
+    "pytorch-triton==3.5.0\n"
+    "torch==2.14.1 ; sys_platform == 'linux' or sys_platform == 'win32'\n"
+    "    # via free-claude-code\n"
 )
 # What uv says when the archive has no uv.lock.
 _NO_LOCK = (
@@ -978,28 +1133,35 @@ def _run_win32_guardian(
     check_timeout: int | None = None,
     export_exit: int = 0,
     export_errors: tuple[str, ...] = (),
+    extras: str = "",
+    torch_backend: str = "",
 ) -> tuple[int, JsonObject, list[str]]:
     """Run a whole update on a local archive with a stub uv.
 
-    The stub's export of the lock writes the lines ``export_errors`` and exits
-    with ``export_exit``. Its startup check takes about ``check_seconds`` and
-    exits with ``check_exit``. Returns the guardian's exit code, its final state
-    and every call to uv.
+    The stub's export of the lock writes ``_EXPORTED_LOCK`` and the lines
+    ``export_errors``, and exits with ``export_exit``. Its startup check takes
+    about ``check_seconds`` and exits with ``check_exit``. Returns the
+    guardian's exit code, its final state and every call to uv.
     """
 
     archive = tmp_path / "archive.zip"
     with zipfile.ZipFile(archive, "w") as source:
         source.writestr("free-claude-code-main/pyproject.toml", "")
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
     tools = tmp_path / "tools"
     tools.mkdir()
+    (tools / "exported.txt").write_text(_EXPORTED_LOCK, encoding="utf-8")
     # ping waits a second between its echoes, in a process of its own.
     wait = f"ping -n {check_seconds + 1} 127.0.0.1 >nul & " if check_seconds else ""
+    # No path written into the stub: cmd reads it in the OEM code page.
     (tools / "uv.cmd").write_text(
         '@>>"%~dp0calls.txt" echo %*\n'
         '@if "%1"=="export" goto export\n'
         f'@if "%1 %2"=="tool run" ({wait}exit /b {check_exit})\n'
         "@exit /b 0\n"
         ":export\n"
+        '@copy /y "%~dp0exported.txt" "%~dp0..\\work\\lock.txt" >nul\n'
         + "".join(f"@>&2 echo {line}\n" for line in export_errors)
         + f"@exit /b {export_exit}\n",
         encoding="ascii",
@@ -1015,8 +1177,6 @@ def _run_win32_guardian(
     assert patched == 1
     guardian = tmp_path / "update_guardian.ps1"
     guardian.write_text(text, encoding="utf-8-sig")
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
     progress = tmp_path / "progress.json"
     environment = {
         **os.environ,
@@ -1054,6 +1214,8 @@ def _run_win32_guardian(
                 if check_timeout is not None
                 else []
             ),
+            *(["-Extras", extras] if extras else []),
+            *(["-TorchBackend", torch_backend] if torch_backend else []),
         ],
         env=environment,
         capture_output=True,
@@ -1105,12 +1267,36 @@ def test_win32_guardian_pins_the_check_and_the_install_to_the_lock(
     constraints = work / "constraints.txt"
     assert calls[0] == (
         f"export --project {work / 'source' / 'free-claude-code-main'} {_LOCK_EXPORT}"
-        f" --output-file {constraints}"
+        f" --output-file {work / 'lock.txt'}"
     )
+    assert constraints.read_text(encoding="utf-8").splitlines() == _PINS.splitlines()
     _export, check, install = calls
-    assert f" --constraints {constraints} --from free-claude-code@" in check
+    assert (
+        f" --constraints {constraints} --no-sources --from free-claude-code@" in check
+    )
     assert check.endswith(f" {work / 'update_startup_check.py'} {constraints}")
-    assert f" --constraints {constraints} free-claude-code@" in install
+    assert f" --constraints {constraints} --no-sources free-claude-code@" in install
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_keeps_the_extras_and_pytorch_build(tmp_path: Path) -> None:
+    """uv installs a tool again with only the extras that its command names.
+
+    And the archive's source for torch, the CUDA 13.0 index, would replace the
+    PyTorch build installed: the backend that the update names goes with
+    --no-sources.
+    """
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path, extras="a,voice-local", torch_backend="cpu"
+    )
+
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    export, check, install = calls
+    assert f" {_LOCK_EXPORT} " in export
+    kept = " --no-sources --torch-backend cpu "
+    assert f"{kept}--from free-claude-code[a,voice-local]@" in check
+    assert f"{kept}free-claude-code[a,voice-local]@" in install
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -1251,6 +1437,23 @@ def test_guardians_export_this_lock_as_pins_that_the_check_reads(
     )
 
 
+def test_updates_ignore_no_source_but_the_pytorch_index() -> None:
+    """Guardians install with --no-sources, from where the installers install.
+
+    The source for torch, the CUDA 13.0 index, has no macOS wheels and would
+    replace the PyTorch build installed. A source for anything else would be
+    ignored too, and its pin looked up on PyPI, where it may not be.
+    """
+
+    pyproject: dict[str, dict[str, dict[str, dict[str, object]]]] = tomllib.loads(
+        (Path(__file__).resolve().parents[2] / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+    )
+
+    assert set(pyproject["tool"]["uv"].get("sources", {})) <= {"torch"}
+
+
 # What the POSIX guardian calls, next to uv and the program it relaunches.
 _POSIX_GUARDIAN_TOOLS = (
     "base64",
@@ -1267,6 +1470,7 @@ _POSIX_GUARDIAN_TOOLS = (
     "pgrep",
     "python3",
     "rm",
+    "sed",
     "sh",
     "sleep",
     "unzip",
@@ -1288,14 +1492,17 @@ def _run_posix_guardian(
     check: str = "",
     check_timeout: int | None = None,
     export: str = "",
+    extras: str = "",
+    torch_backend: str = "",
 ) -> tuple[JsonObject, list[str], str, str]:
     """Run a whole update on a local archive with only stubs around it.
 
     ``check`` and ``export`` are shell code that the stub uv runs as the startup
-    check and as the export of the lock. Returns the final state, every call to
-    uv and to the app installer, the PATH of the relaunched program, and the
-    guardian's own output. Fails when anything that the update started still
-    runs after it: the relaunched stub ends at once.
+    check and as the export of the lock; the export writes ``_EXPORTED_LOCK``
+    unless told otherwise. Returns the final state, every call to uv and to the
+    app installer, the PATH of the relaunched program, and the guardian's own
+    output. Fails when anything that the update started still runs after it:
+    the relaunched stub ends at once.
     """
 
     # The macOS app, opened from Finder, finds the system's bash 3.2.
@@ -1315,6 +1522,11 @@ def _run_posix_guardian(
             (tools / name).symlink_to(found)
     _executable(tools / "uname", f"echo {system}\n")
     calls = tmp_path / "calls.txt"
+    work_dir = tmp_path / "work"
+    work_dir.mkdir()
+    exported = tmp_path / "exported lock.txt"
+    exported.write_text(_EXPORTED_LOCK, encoding="utf-8")
+    export = export or f"cat '{exported}' >'{work_dir}/lock.txt'\n"
     uv = tools / "uv" if uv_directory == "system" else home / uv_directory / "uv"
     uv.parent.mkdir(parents=True, exist_ok=True)
     _executable(
@@ -1323,7 +1535,7 @@ def _run_posix_guardian(
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
         f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n"
         + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check else "")
-        + (f'if [ "$1" = "export" ]; then\n{export}fi\n' if export else ""),
+        + f'if [ "$1" = "export" ]; then\n{export}fi\n',
     )
     _executable(
         tool_bin / "fcc-desktop",
@@ -1356,8 +1568,6 @@ def _run_posix_guardian(
     assert patched == 1
     guardian = tmp_path / "update_guardian.sh"
     guardian.write_text(text, encoding="utf-8", newline="\n")
-    work_dir = tmp_path / "work"
-    work_dir.mkdir()
     progress = tmp_path / "progress.json"
     command = [
         bash,
@@ -1371,8 +1581,12 @@ def _run_posix_guardian(
         "3.14.9",
         str(tmp_path),
     ]
-    if check_timeout is not None:
-        command.append(str(check_timeout))
+    limit = "" if check_timeout is None else str(check_timeout)
+    if extras or torch_backend:
+        # As the updater passes them: after the time limits, empty for defaults.
+        command += [limit, "", extras, torch_backend]
+    elif limit:
+        command.append(limit)
 
     # Every process that the update starts inherits this pipe, which reads as
     # closed only once none of them runs any more.
@@ -1533,12 +1747,36 @@ def test_posix_guardian_pins_the_check_and_the_install_to_the_lock(
     constraints = work / "constraints.txt"
     assert calls[0] == (
         f"uv export --project {work}/source/free-claude-code-main {_LOCK_EXPORT}"
-        f" --output-file {constraints} (preference)"
+        f" --output-file {work}/lock.txt (preference)"
     )
+    assert constraints.read_text(encoding="utf-8") == _PINS
     _export, check, install = calls
-    assert f" --constraints {constraints} --from free-claude-code@" in check
+    assert (
+        f" --constraints {constraints} --no-sources --from free-claude-code@" in check
+    )
     assert check.endswith(f" {work}/update_startup_check.py {constraints} (preference)")
-    assert f" --constraints {constraints} free-claude-code@" in install
+    assert f" --constraints {constraints} --no-sources free-claude-code@" in install
+
+
+@_POSIX_ONLY
+def test_posix_guardian_keeps_the_extras_and_pytorch_build(tmp_path: Path) -> None:
+    """uv installs a tool again with only the extras that its command names.
+
+    And the archive's source for torch, the CUDA 13.0 index, has no macOS
+    wheels: the backend that the update names goes with --no-sources.
+    """
+
+    state, calls, _path, output = _run_posix_guardian(
+        tmp_path, system="Darwin", extras="a,voice-local", torch_backend="cpu"
+    )
+
+    assert state["stage"] == "done", output
+    export, check, install = calls
+    assert f" {_LOCK_EXPORT} " in export
+    kept = " --no-sources --torch-backend cpu "
+    assert f"{kept}--from free-claude-code[a,voice-local]@" in check
+    assert f"{kept}free-claude-code[a,voice-local]@" in install
+    assert "installing: Installing free-claude-code[a,voice-local] from " in output
 
 
 @_POSIX_ONLY

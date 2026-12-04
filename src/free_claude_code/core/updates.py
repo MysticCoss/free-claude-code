@@ -1,4 +1,4 @@
-"""Pure helpers for the in-app update flow (version compare + GitHub URLs).
+"""Pure helpers for the in-app update flow (versions, GitHub URLs, uv receipts).
 
 Kept SDK-free and I/O-free per architecture rules: providers alone talk to
 the network; this module only computes values and validates config strings.
@@ -18,6 +18,11 @@ _BRANCH_SEGMENT_PATTERN = re.compile(r"^[A-Za-z0-9._-]+$")
 _FORK_LABEL_PATTERN = re.compile(r"f(\d+(?:\.\d+)*)")
 # Exact interpreter pin: ``requires-python = "==3.14.7"``.
 _EXACT_PYTHON_PATTERN = re.compile(r"==\s*(\d+\.\d+\.\d+)")
+# An extra's name in a uv tool receipt (``voice-local``), safe in a package spec.
+_EXTRA_NAME_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?")
+# The local label of a PyTorch build from a PyTorch index, which names uv's
+# ``--torch-backend`` for it: ``+cpu``, ``+cu130``, ``+rocm6.3``, ``+xpu``.
+_TORCH_BACKEND_PATTERN = re.compile(r"cpu|cu\d+|rocm\d+(?:\.\d+)*|xpu")
 
 
 def update_capable(version: str) -> bool:
@@ -117,6 +122,64 @@ def parse_pyproject_python(text: str) -> str | None:
         return None
     match = _EXACT_PYTHON_PATTERN.fullmatch(requirement.strip())
     return match.group(1) if match else None
+
+
+def parse_receipt_extras(text: str, package: str) -> tuple[str, ...]:
+    """Return the extras that a uv tool receipt installed ``package`` with.
+
+    uv reinstalls a tool with only the extras that its command names, so an
+    update names these again. Names unsafe in a package spec are left out.
+    """
+
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError:
+        return ()
+    tool = data.get("tool")
+    if not isinstance(tool, dict):
+        return ()
+    requirements = tool.get("requirements")
+    if not isinstance(requirements, list):
+        return ()
+    wanted = _distribution_name(package)
+    for requirement in requirements:
+        if not isinstance(requirement, dict):
+            continue
+        name = requirement.get("name")
+        if not isinstance(name, str) or _distribution_name(name) != wanted:
+            continue
+        extras = requirement.get("extras")
+        if not isinstance(extras, list):
+            return ()
+        return tuple(
+            sorted(
+                {
+                    extra
+                    for extra in extras
+                    if isinstance(extra, str) and _EXTRA_NAME_PATTERN.fullmatch(extra)
+                }
+            )
+        )
+    return ()
+
+
+def torch_backend(version: str) -> str | None:
+    """Return uv's ``--torch-backend`` for an installed PyTorch version.
+
+    A build from a PyTorch index carries its backend as its local label
+    (``2.14.1+cu130``); one from PyPI carries none.
+    """
+
+    _, separator, label = version.strip().partition("+")
+    if separator and _TORCH_BACKEND_PATTERN.fullmatch(label):
+        return label
+    return None
+
+
+def _distribution_name(name: str) -> str:
+    """Return a distribution name in its PEP 503 form, for comparison."""
+
+    return re.sub(r"[-_.]+", "-", name).lower()
 
 
 def validate_update_repo(value: str) -> str:

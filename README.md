@@ -562,6 +562,14 @@ fcc-update
 
 `fcc-update` installs this fork from the GitHub branch set by `FCC_UPDATE_REPO` and `FCC_UPDATE_BRANCH` (default `MysticCoss/free-claude-code@main`), the same source as the Admin UI's in-app update. If FCC is already up to date, the command stops. Otherwise, it shows the installed and available versions, downloads the branch, and checks that the new version installs and its server imports in a throwaway environment, without starting it. It installs the new version only when that check passes; otherwise the installed version stays. The dependencies installed are the versions pinned in the branch's `uv.lock`, the ones CI tests. If that lock is missing, cannot be read, needs a newer uv (`uv self update`), or leaves a dependency unpinned, nothing is installed. The update does not run the test suite; CI runs it on pull requests. If the version check fails, retry the command.
 
+An update keeps local voice (`voice_local`) when FCC has it, with the same PyTorch build. Updates made by versions before 6.19.65+f2.2 removed local voice, the update to 6.19.65+f2.2 included. To add it back once, stop all FCC commands and run:
+
+```sh
+uv tool install --force --refresh-package free-claude-code --no-sources --torch-backend cu130 "free-claude-code[voice_local]@https://github.com/MysticCoss/free-claude-code/archive/refs/heads/main.zip"
+```
+
+`cu130` is the CUDA 13.0 build of PyTorch, the one that this fork's `uv.lock` pins; it needs an NVIDIA driver for CUDA 13.0 or later. Without one, and on macOS, use `cpu` instead. An update keeps another build only if that build offers the versions that the new version's `uv.lock` pins. Many do not: some CUDA builds lack the pinned PyTorch version, Linux CUDA builds other than `cu130` need other CUDA libraries, and Intel GPU builds (`xpu`) need libraries that the lock does not pin. The update then stops before it installs anything; reinstall with `cu130` or `cpu` to update again.
+
 To reinstall FCC or change optional components while already up to date, run the [installer](#install) directly.
 
 If your installation does not have `fcc-update` yet, run the [installer](#install) once to add it.

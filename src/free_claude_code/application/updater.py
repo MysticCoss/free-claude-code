@@ -8,7 +8,8 @@ processes are running, downloads the configured branch archive, pins its
 dependencies to the archive's ``uv.lock``, checks that the new version
 installs and imports its server (``update_startup_check.py``; the test suite
 runs in CI, not here), installs with ``uv tool install --force``, and
-relaunches the original command.
+relaunches the original command. The new version keeps the extras installed
+now (local voice) and their PyTorch build, which this module finds for it.
 
 Ownership split (avoids any read-modify-write races):
 
@@ -25,11 +26,13 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from importlib.metadata import distributions
 from pathlib import Path
 
 import httpx
 from loguru import logger
 
+from free_claude_code.application.update_startup_check import DISTRIBUTION
 from free_claude_code.config.paths import (
     update_progress_path,
     update_state_path,
@@ -42,7 +45,9 @@ from free_claude_code.core.updates import (
     is_newer_version,
     parse_pyproject_python,
     parse_pyproject_version,
+    parse_receipt_extras,
     raw_pyproject_url,
+    torch_backend,
     update_capable,
 )
 from free_claude_code.core.version import package_version
@@ -156,11 +161,14 @@ class UpdateService:
         progress_path: Path | None = None,
         work_dir: Path | None = None,
         spawn: Callable[[list[str]], None] | None = None,
+        environment: Path | None = None,
     ) -> None:
         self._state_path = state_path or update_state_path()
         self._progress_path = progress_path or update_progress_path()
         self._work_dir = work_dir or update_work_dir_path()
         self._spawn = spawn or default_spawn
+        # The environment that uv tool install made for this FCC.
+        self._environment = environment or Path(sys.prefix)
 
     def snapshot(self, settings: Settings) -> JsonObject:
         """Return the Admin-facing update state without touching the network."""
@@ -442,6 +450,33 @@ class UpdateService:
         info = sys.version_info
         return f"{info.major}.{info.minor}.{info.micro}"
 
+    def _installed_extras(self) -> str:
+        """The extras uv installed this FCC with, comma-separated.
+
+        uv records them in its receipt and installs a tool again with only the
+        extras that its command names.
+        """
+
+        try:
+            text = (self._environment / "uv-receipt.toml").read_text(encoding="utf-8")
+        except OSError:
+            return ""
+        return ",".join(parse_receipt_extras(text, DISTRIBUTION))
+
+    def _installed_torch_backend(self) -> str:
+        """The PyTorch build beside this FCC, as uv's ``--torch-backend`` names it.
+
+        uv does not record the backend it installed PyTorch with, but a build
+        from a PyTorch index names it in its version. Empty for none.
+        """
+
+        environment = self._environment.resolve()
+        for found in distributions(name="torch"):
+            location = Path(str(found.locate_file(""))).resolve()
+            if location.is_relative_to(environment):
+                return torch_backend(found.version) or ""
+        return ""
+
     def _guardian_command(
         self,
         script: Path,
@@ -456,9 +491,11 @@ class UpdateService:
         archive_url = build_archive_url(
             settings.fcc_update_repo, settings.fcc_update_branch
         )
+        extras = self._installed_extras()
+        backend = self._installed_torch_backend()
         if sys.platform == "win32":
             python_spec = f"cpython-{python_version}-windows-x86_64-none"
-            return [
+            command = [
                 "powershell",
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -482,7 +519,13 @@ class UpdateService:
                 "-Cwd",
                 os.getcwd(),
             ]
-        return [
+            # PowerShell refuses an empty value for a parameter: name only these.
+            if extras:
+                command += ["-Extras", extras]
+            if backend:
+                command += ["-TorchBackend", backend]
+            return command
+        command = [
             "bash",
             str(script),
             str(wait_pid),
@@ -494,3 +537,7 @@ class UpdateService:
             python_version,
             os.getcwd(),
         ]
+        if extras or backend:
+            # After the two time limits, which keep their defaults.
+            command += ["", "", extras, backend]
+        return command
