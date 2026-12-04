@@ -30,6 +30,7 @@ import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from types import ModuleType
+from typing import NamedTuple
 
 # The oldest fork release whose in-app update works on every platform. Its
 # guardian (f1.x) still runs the new version's tests before it installs, so
@@ -39,8 +40,13 @@ LEGACY_REF = "c682e34a91368dda08bb93ce748b65a8d41e6270"
 # to the branch with the branch's own guardian.
 OLD_VERSION = "6.19.60+f1.0"
 
-RELEASE_FILES = {".python-version", "pyproject.toml", "uv.lock"}
+# What installations get from the source archive. .gitattributes is there
+# because it sets the line endings of the archive's scripts.
+RELEASE_FILES = {".gitattributes", ".python-version", "pyproject.toml", "uv.lock"}
 RELEASE_DIRS = ("assets/", "scripts/", "src/")
+# What the test run of an f1.x guardian loads besides those: pytest loads a
+# plugin from e2e/, and the tests import smoke/.
+TEST_PATHS = ("e2e/", "smoke/", "tests/")
 E2E_PATHS = (".github/e2e/", ".github/workflows/release-gate.yml")
 # What runs when an installation updates itself: its guardian, the updater that
 # schedules it, the startup check, the version rule, fcc-update and the macOS
@@ -142,6 +148,38 @@ def touches(paths: list[str], prefixes: tuple[str, ...]) -> bool:
     return any(path.startswith(prefixes) or path in prefixes for path in paths)
 
 
+def installed(paths: list[str]) -> list[str]:
+    """The changed paths that installations get from the source archive."""
+
+    return sorted(
+        path for path in paths if path in RELEASE_FILES or path.startswith(RELEASE_DIRS)
+    )
+
+
+class Scenarios(NamedTuple):
+    """The groups of end-to-end scenarios that a change can break."""
+
+    # main updates to the branch on Linux, macOS, the macOS app and Windows.
+    base: bool
+    # The oldest fork release updates to the branch and runs its tests first.
+    legacy: bool
+    # The branch updates itself with its own guardian.
+    own: bool
+    # fcc-update updates an installation to the branch.
+    cli: bool
+
+
+def scenarios_for(paths: list[str]) -> Scenarios:
+    e2e = touches(paths, E2E_PATHS)
+    base = bool(installed(paths)) or e2e
+    return Scenarios(
+        base=base,
+        legacy=base or touches(paths, TEST_PATHS),
+        own=e2e or touches(paths, UPDATE_PATHS),
+        cli=e2e or touches(paths, CLI_PATHS),
+    )
+
+
 def fetch(url: str) -> bytes:
     request = urllib.request.Request(url, headers={"User-Agent": "fcc-release-gate"})
     with urllib.request.urlopen(request, timeout=120) as response:
@@ -217,9 +255,7 @@ def plan(environ: dict[str, str], write: Callable[[str, str], None]) -> None:
             "become exactly what was tested."
         )
     paths = changed_paths(base, head)
-    release = sorted(
-        path for path in paths if path in RELEASE_FILES or path.startswith(RELEASE_DIRS)
-    )
+    release = installed(paths)
     base_version = version_of(base)
     head_version = version_of(head)
     workspace = Path(tempfile.mkdtemp(prefix="fcc-release-gate-"))
@@ -249,12 +285,7 @@ def plan(environ: dict[str, str], write: Callable[[str, str], None]) -> None:
                 "would be offered it. Raise the fork revision."
             )
 
-    run_e2e = touches(paths, E2E_PATHS)
-    base_set = bool(release) or run_e2e
-    tests_changed = touches(paths, ("tests/",))
-    update_set = run_e2e or touches(paths, UPDATE_PATHS)
-    cli_set = run_e2e or touches(paths, CLI_PATHS)
-
+    needed = scenarios_for(paths)
     published = {
         "published_ref": base,
         "published_version": base_version if newer else OLD_VERSION,
@@ -269,19 +300,17 @@ def plan(environ: dict[str, str], write: Callable[[str, str], None]) -> None:
         "published_python": python_of(LEGACY_REF),
     }
     jobs: list[dict[str, str]] = []
-    if base_set:
+    if needed.base:
         jobs += [
             job("Linux, main updates", LINUX, "posix.sh", "published", published),
             job("macOS, main updates", MACOS, "posix.sh", "published", published),
             job("macOS app, main updates", MACOS, "app.sh", "app-published", published),
             job("Windows, main updates", WINDOWS, "run.ps1", "published", published),
         ]
-    if (base_set or tests_changed) and legacy_rule.is_newer(
-        head_version, legacy_version
-    ):
+    if needed.legacy and legacy_rule.is_newer(head_version, legacy_version):
         name = f"Linux, {legacy_version} updates"
         jobs.append(job(name, LINUX, "posix.sh", "published", legacy))
-    if update_set:
+    if needed.own:
         jobs += [
             job("Linux, branch updates itself", LINUX, "posix.sh", "auto", {}),
             job(
@@ -294,7 +323,7 @@ def plan(environ: dict[str, str], write: Callable[[str, str], None]) -> None:
             job("macOS app, branch updates itself", MACOS, "app.sh", "app-self", {}),
             job("Windows, branch updates itself", WINDOWS, "run.ps1", "auto", {}),
         ]
-    if cli_set:
+    if needed.cli:
         jobs += [
             job("Linux, fcc-update", LINUX, "posix.sh", "cli", {}),
             job("Windows, fcc-update", WINDOWS, "run.ps1", "cli", {}),
