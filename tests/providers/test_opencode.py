@@ -52,6 +52,7 @@ from free_claude_code.providers.opencode.catalog import (
 from free_claude_code.providers.opencode.user_agent import opencode_user_agent
 from tests.api.test_response_streams import _serve
 from tests.api.test_tool_call_buffer import _response
+from tests.provider_calls import provider_call
 from tests.providers.support import (
     capture_openai_chat_wire_body,
     immediate_admission,
@@ -280,9 +281,9 @@ def _provider_with_wire_transports(
         return_value=generation_client,
     ):
         provider = create_opencode_provider(
-            "opencode_zen",
             _config(),
-            immediate_admission(
+            provider_id="opencode_zen",
+            admission=immediate_admission(
                 provider_name="opencode_zen",
                 max_attempts=max_attempts,
             ),
@@ -301,8 +302,7 @@ async def _collect(
             frame
             async for chunk in provider.stream_messages(
                 _request(model, **overrides),
-                input_tokens=2,
-                request_id="req_opencode",
+                provider_call(model, request_id="req_opencode", input_tokens=2),
             )
             for frame in chunk.frames
         ]
@@ -319,8 +319,9 @@ async def _collect_responses(
             frame
             async for chunk in provider.stream_responses(
                 _responses_request(model, **overrides),
-                input_tokens=2,
-                request_id="req_opencode_responses",
+                provider_call(
+                    model, request_id="req_opencode_responses", input_tokens=2
+                ),
             )
             for frame in chunk.frames
         ]
@@ -337,10 +338,12 @@ async def _collect_ingress(
     """Send one toolless request through any of the provider's four ingresses."""
     stream: AsyncIterator[StreamOutput]
     if ingress == "messages":
-        stream = provider.stream_messages(_request(model), reasoning=reasoning)
+        stream = provider.stream_messages(
+            _request(model), provider_call(model, reasoning=reasoning)
+        )
     elif ingress == "responses":
         stream = provider.stream_responses(
-            _responses_request(model), reasoning=reasoning
+            _responses_request(model), provider_call(model, reasoning=reasoning)
         )
     elif ingress == "chat":
         stream = provider.stream_chat(
@@ -349,7 +352,7 @@ async def _collect_ingress(
                 messages=[{"role": "user", "content": "hello"}],
                 stream=True,
             ),
-            reasoning=reasoning,
+            provider_call(model, reasoning=reasoning),
         )
     else:
         stream = provider.stream_gemini(
@@ -359,7 +362,7 @@ async def _collect_ingress(
                     "contents": [{"role": "user", "parts": [{"text": "hello"}]}],
                 }
             ),
-            reasoning=reasoning,
+            provider_call(model, reasoning=reasoning),
         )
     return "".join([frame async for chunk in stream for frame in chunk.frames])
 
@@ -386,9 +389,9 @@ def test_client_identifies_as_first_party_opencode_user_agent(
         patch("httpx.AsyncClient"),
     ):
         create_opencode_provider(
-            provider_id,
             _config(),
-            immediate_admission(provider_name=provider_id),
+            provider_id=provider_id,
+            admission=immediate_admission(provider_name=provider_id),
         )
 
     assert mock_openai.call_args.kwargs["default_headers"] == {
@@ -856,7 +859,10 @@ async def test_chat_and_gemini_client_tools_are_kept_with_free_tier_names() -> N
         }
     )
     try:
-        for stream in (provider.stream_chat(chat), provider.stream_gemini(gemini)):
+        for stream in (
+            provider.stream_chat(chat, provider_call(chat.model)),
+            provider.stream_gemini(gemini, provider_call(gemini.model)),
+        ):
             async for _ in stream:
                 pass
     finally:
@@ -976,7 +982,9 @@ async def test_responses_tool_search_accepts_optional_codex_arguments() -> None:
         body = "".join(
             [
                 frame
-                async for chunk in provider.stream_responses(request)
+                async for chunk in provider.stream_responses(
+                    request, provider_call(request.model)
+                )
                 for frame in chunk.frames
             ]
         )
@@ -1589,9 +1597,9 @@ def test_build_request_body_replays_tool_reasoning_natively(
         patch("httpx.AsyncClient"),
     ):
         provider = create_opencode_provider(
-            provider_id,
             _config(),
-            immediate_admission(provider_name=provider_id),
+            provider_id=provider_id,
+            admission=immediate_admission(provider_name=provider_id),
         )
     request = MessagesRequest.model_validate(
         {
@@ -1657,9 +1665,9 @@ async def test_tool_only_history_sends_empty_reasoning_content_on_wire(
         patch("httpx.AsyncClient"),
     ):
         provider = create_opencode_provider(
-            provider_id,
             _config(),
-            immediate_admission(provider_name=provider_id),
+            provider_id=provider_id,
+            admission=immediate_admission(provider_name=provider_id),
         )
     request = MessagesRequest.model_validate(
         {

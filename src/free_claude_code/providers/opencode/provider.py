@@ -3,13 +3,14 @@
 import json
 import sys
 from collections.abc import AsyncIterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import override
 
 import httpx
 
 from free_claude_code.application.errors import InvalidRequestError
 from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.application.ports import ProviderCall
 from free_claude_code.core.anthropic import ReasoningReplayMode
 from free_claude_code.core.anthropic.models import MessagesRequest, Tool
 from free_claude_code.core.chat_completions.request import ChatRequest
@@ -21,16 +22,13 @@ from free_claude_code.core.openai_responses import (
     ResponsesToolPolicy,
 )
 from free_claude_code.core.reasoning import (
-    DEFAULT_REASONING_POLICY,
     ReasoningControl,
     ReasoningPolicy,
 )
 from free_claude_code.core.session_id import conversation_seed, opencode_request_headers
 from free_claude_code.core.stream_output import StreamOutput
-from free_claude_code.core.stream_recovery import ContinuationSeed
 from free_claude_code.providers.admission import ProviderAdmissionController
 from free_claude_code.providers.base import BaseProvider, ProviderConfig
-from free_claude_code.providers.endpoint_types import EndpointContext
 from free_claude_code.providers.history_negotiation import HistoryModeCache
 from free_claude_code.providers.http import close_provider_stream
 from free_claude_code.providers.openai_chat import (
@@ -278,74 +276,32 @@ class OpenCodeProvider(BaseProvider):
         return upstream_headers
 
     def stream_messages(
-        self,
-        request: MessagesRequest,
-        input_tokens: int = 0,
-        *,
-        request_id: str | None = None,
-        response_model: str | None = None,
-        reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
-        endpoint_context: EndpointContext | None = None,
-        request_headers: Mapping[str, str] | None = None,
-        model_info: ProviderModelInfo | None = None,
-        continuation: ContinuationSeed | None = None,
+        self, request: MessagesRequest, call: ProviderCall
     ) -> AsyncIterator[StreamOutput]:
-        return self._dispatch_stream(
-            request,
-            input_tokens=input_tokens,
-            request_id=request_id,
-            response_model=response_model or request.model,
-            reasoning=reasoning,
-            endpoint_context=endpoint_context,
-            request_headers=request_headers,
-            continuation=continuation,
-        )
+        return self._dispatch_stream(request, call)
 
     async def _dispatch_stream(
-        self,
-        request: MessagesRequest,
-        *,
-        input_tokens: int,
-        request_id: str | None,
-        response_model: str,
-        reasoning: ReasoningPolicy,
-        endpoint_context: EndpointContext | None = None,
-        request_headers: Mapping[str, str] | None = None,
-        continuation: ContinuationSeed | None = None,
+        self, request: MessagesRequest, call: ProviderCall
     ) -> AsyncIterator[StreamOutput]:
         await ensure_opencode_version(proxy=self._config.proxy)
-        snapshot = await self._catalog.snapshot(request_id=request_id)
+        snapshot = await self._catalog.snapshot(request_id=call.request_id)
         route = self._require_route(snapshot, request.model)
         routed = _ensure_messages_tools(_routed_messages_request(request, route))
+        routed_call = replace(call, model_info=route.model_info)
+        extra_headers = self._upstream_headers(
+            call.request_headers, request, call.request_id
+        )
         selected_stream: AsyncIterator[StreamOutput] | None = None
         try:
             if route.transport is OpenCodeUpstreamTransport.RESPONSES:
                 selected_stream = self._responses.stream_messages(
                     routed,
-                    input_tokens=input_tokens,
-                    request_id=request_id,
-                    response_model=response_model,
-                    reasoning=_wire_reasoning(reasoning),
-                    endpoint_context=endpoint_context,
-                    extra_headers=self._upstream_headers(
-                        request_headers or {}, request, request_id
-                    ),
-                    model_info=route.model_info,
-                    continuation=continuation,
+                    replace(routed_call, reasoning=_wire_reasoning(call.reasoning)),
+                    extra_headers=extra_headers,
                 )
             else:
                 selected_stream = self._chat.stream_messages(
-                    routed,
-                    input_tokens=input_tokens,
-                    request_id=request_id,
-                    response_model=response_model,
-                    reasoning=reasoning,
-                    endpoint_context=endpoint_context,
-                    extra_headers=self._upstream_headers(
-                        request_headers or {}, request, request_id
-                    ),
-                    model_info=route.model_info,
-                    continuation=continuation,
+                    routed, routed_call, extra_headers=extra_headers
                 )
             async for event in selected_stream:
                 yield event
@@ -355,104 +311,42 @@ class OpenCodeProvider(BaseProvider):
                     selected_stream,
                     active_error=sys.exception(),
                     provider_name=self._opencode_profile.provider_name,
-                    request_id=request_id,
+                    request_id=call.request_id,
                 )
 
     @override
     def stream_chat(
-        self,
-        request: ChatRequest,
-        input_tokens: int = 0,
-        *,
-        request_id: str | None = None,
-        response_model: str | None = None,
-        reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
-        endpoint_context: EndpointContext | None = None,
-        request_headers: Mapping[str, str] | None = None,
-        model_info: ProviderModelInfo | None = None,
-        continuation: ContinuationSeed | None = None,
+        self, request: ChatRequest, call: ProviderCall
     ) -> AsyncIterator[StreamOutput]:
-        return self._dispatch_openai_stream(
-            request,
-            input_tokens=input_tokens,
-            request_id=request_id,
-            response_model=response_model or request.model,
-            reasoning=reasoning,
-            endpoint_context=endpoint_context,
-            request_headers=request_headers,
-            continuation=continuation,
-        )
+        return self._dispatch_openai_stream(request, call)
 
     @override
     def stream_gemini(
-        self,
-        request: GeminiRequest,
-        input_tokens: int = 0,
-        *,
-        request_id: str | None = None,
-        response_model: str | None = None,
-        reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
-        endpoint_context: EndpointContext | None = None,
-        request_headers: Mapping[str, str] | None = None,
-        model_info: ProviderModelInfo | None = None,
-        continuation: ContinuationSeed | None = None,
+        self, request: GeminiRequest, call: ProviderCall
     ) -> AsyncIterator[StreamOutput]:
-        return self._dispatch_openai_stream(
-            request,
-            input_tokens=input_tokens,
-            request_id=request_id,
-            response_model=response_model or request.model,
-            reasoning=reasoning,
-            endpoint_context=endpoint_context,
-            request_headers=request_headers,
-            continuation=continuation,
-        )
+        return self._dispatch_openai_stream(request, call)
 
     def stream_responses(
-        self,
-        request: OpenAIResponsesRequest,
-        input_tokens: int = 0,
-        *,
-        request_id: str | None = None,
-        response_model: str | None = None,
-        reasoning: ReasoningPolicy = DEFAULT_REASONING_POLICY,
-        endpoint_context: EndpointContext | None = None,
-        request_headers: Mapping[str, str] | None = None,
-        model_info: ProviderModelInfo | None = None,
-        continuation: ContinuationSeed | None = None,
+        self, request: OpenAIResponsesRequest, call: ProviderCall
     ) -> AsyncIterator[StreamOutput]:
-        return self._dispatch_openai_stream(
-            request,
-            input_tokens=input_tokens,
-            request_id=request_id,
-            response_model=response_model or request.model,
-            reasoning=reasoning,
-            endpoint_context=endpoint_context,
-            request_headers=request_headers,
-            continuation=continuation,
-        )
+        return self._dispatch_openai_stream(request, call)
 
     async def _dispatch_openai_stream(
         self,
         request: OpenAIResponsesRequest | GeminiRequest | ChatRequest,
-        *,
-        input_tokens: int,
-        request_id: str | None,
-        response_model: str,
-        reasoning: ReasoningPolicy,
-        endpoint_context: EndpointContext | None = None,
-        request_headers: Mapping[str, str] | None = None,
-        continuation: ContinuationSeed | None = None,
+        call: ProviderCall,
     ) -> AsyncIterator[StreamOutput]:
         await ensure_opencode_version(proxy=self._config.proxy)
-        snapshot = await self._catalog.snapshot(request_id=request_id)
+        snapshot = await self._catalog.snapshot(request_id=call.request_id)
         route = self._require_route(snapshot, request.model)
         routed = _ensure_openai_tools(
             request.model_copy(update={"model": route.upstream_model_id}, deep=True)
         )
         extra_headers = self._upstream_headers(
-            request_headers or {}, request, request_id
+            call.request_headers, request, call.request_id
         )
+        routed_call = replace(call, model_info=route.model_info)
+        wire_call = replace(routed_call, reasoning=_wire_reasoning(call.reasoning))
         selected_stream: AsyncIterator[StreamOutput] | None = None
         try:
             responses_upstream = route.transport is OpenCodeUpstreamTransport.RESPONSES
@@ -460,64 +354,28 @@ class OpenCodeProvider(BaseProvider):
                 if responses_upstream:
                     selected_stream = self._responses.stream_chat(
                         routed,
-                        input_tokens=input_tokens,
-                        request_id=request_id,
-                        response_model=response_model,
-                        reasoning=_wire_reasoning(reasoning),
-                        endpoint_context=endpoint_context,
+                        wire_call,
                         extra_headers=extra_headers,
-                        model_info=route.model_info,
-                        include_thoughts=reasoning.output_enabled,
-                        continuation=continuation,
+                        include_thoughts=call.reasoning.output_enabled,
                     )
                 else:
                     selected_stream = self._chat.stream_chat(
-                        routed,
-                        input_tokens=input_tokens,
-                        request_id=request_id,
-                        response_model=response_model,
-                        reasoning=reasoning,
-                        endpoint_context=endpoint_context,
-                        extra_headers=extra_headers,
-                        continuation=continuation,
+                        routed, call, extra_headers=extra_headers
                     )
             elif isinstance(routed, GeminiRequest):
                 transport = self._responses if responses_upstream else self._chat
                 selected_stream = transport.stream_gemini(
                     routed,
-                    input_tokens=input_tokens,
-                    request_id=request_id,
-                    response_model=response_model,
-                    reasoning=(
-                        _wire_reasoning(reasoning) if responses_upstream else reasoning
-                    ),
-                    endpoint_context=endpoint_context,
+                    wire_call if responses_upstream else routed_call,
                     extra_headers=extra_headers,
-                    model_info=route.model_info,
-                    continuation=continuation,
                 )
             elif responses_upstream:
                 selected_stream = self._responses.stream_responses(
-                    routed,
-                    input_tokens=input_tokens,
-                    request_id=request_id,
-                    response_model=response_model,
-                    reasoning=_wire_reasoning(reasoning),
-                    endpoint_context=endpoint_context,
-                    extra_headers=extra_headers,
-                    model_info=route.model_info,
-                    continuation=continuation,
+                    routed, wire_call, extra_headers=extra_headers
                 )
             else:
                 selected_stream = self._chat.stream_responses(
-                    routed,
-                    input_tokens=input_tokens,
-                    request_id=request_id,
-                    response_model=response_model,
-                    reasoning=reasoning,
-                    endpoint_context=endpoint_context,
-                    extra_headers=extra_headers,
-                    continuation=continuation,
+                    routed, call, extra_headers=extra_headers
                 )
             async for event in selected_stream:
                 yield event
@@ -527,7 +385,7 @@ class OpenCodeProvider(BaseProvider):
                     selected_stream,
                     active_error=sys.exception(),
                     provider_name=self._opencode_profile.provider_name,
-                    request_id=request_id,
+                    request_id=call.request_id,
                 )
 
     def _require_route(
@@ -545,11 +403,11 @@ class OpenCodeProvider(BaseProvider):
 
 
 def create_opencode_provider(
-    provider_id: str,
     config: ProviderConfig,
+    *,
+    provider_id: str,
     admission: ProviderAdmissionController,
     history_cache: HistoryModeCache | None = None,
-    *,
     catalog_client: httpx.AsyncClient | None = None,
 ) -> OpenCodeProvider:
     """Construct one catalog-aware OpenCode provider."""

@@ -21,6 +21,7 @@ from free_claude_code.providers.output_floor import (
     parse_output_token_floor,
     raise_output_tokens,
 )
+from tests.provider_calls import provider_call
 from tests.providers.support import REASONING_ON, immediate_admission
 from tests.stream_contracts import text_content
 from tests.wire_payload import decode_object, int_payload
@@ -255,10 +256,12 @@ async def test_responses_transport_raises_to_floor_and_retries():
                         "max_tokens": 8,
                     }
                 ),
-                input_tokens=11,
-                request_id="req_floor",
-                response_model="public-model",
-                reasoning=REASONING_ON,
+                provider_call(
+                    "public-model",
+                    request_id="req_floor",
+                    reasoning=REASONING_ON,
+                    input_tokens=11,
+                ),
             )
             for frame in event.frames
         ]
@@ -308,10 +311,12 @@ async def test_responses_transport_does_not_retry_compliant_body_twice():
             frame
             async for event in transport.stream_messages(
                 request,
-                input_tokens=11,
-                request_id="req_floor_ok",
-                response_model="public-model",
-                reasoning=REASONING_ON,
+                provider_call(
+                    "public-model",
+                    request_id="req_floor_ok",
+                    reasoning=REASONING_ON,
+                    input_tokens=11,
+                ),
             )
             for frame in event.frames
         ]

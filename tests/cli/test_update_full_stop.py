@@ -29,7 +29,8 @@ from tests.api.support import create_test_app, runtime_for_app
 def _ephemeral_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+        address: tuple[str, int] = probe.getsockname()
+        return address[1]
 
 
 def _settings(*, desktop_port: int | None = None) -> Settings:
