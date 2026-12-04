@@ -1,6 +1,8 @@
 """Pure FastAPI application factory."""
 
+import inspect
 from collections.abc import Sequence
+from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.exception_handlers import (
@@ -56,9 +58,36 @@ def _public_http_error_message(detail: object) -> str:
     return str(detail)
 
 
+def _without_native_telemetry() -> dict[str, Any]:
+    """Return the FastAPI options that keep its own OpenTelemetry instrumentation off.
+
+    FastAPI 0.142 and later instrument every request once they see a configured
+    OpenTelemetry provider. FCC exports no telemetry, and an installation that is
+    not pinned to uv.lock (as older FCC updaters make) can pair FastAPI with an
+    OpenTelemetry release that it misreads: opentelemetry-api 1.46.0 moved its
+    default logger provider, so FastAPI 0.165.1 takes it for a configured one and
+    then calls get_logger with arguments that 1.46.0 refuses, failing every request
+    with HTTP 500. The FastAPI release in uv.lock has no telemetry option.
+    """
+    if "telemetry" not in inspect.signature(FastAPI).parameters:
+        return {}
+    return {
+        "telemetry": {
+            "tracing": False,
+            "metrics": False,
+            "logs": False,
+            "auto_configure": False,
+        }
+    }
+
+
 def create_app(services: ApiServices) -> FastAPI:
     """Create the HTTP adapter around explicitly supplied runtime services."""
-    app = FastAPI(title="Claude Code Proxy", version=package_version())
+    app = FastAPI(
+        title="Claude Code Proxy",
+        version=package_version(),
+        **_without_native_telemetry(),
+    )
     app.state.services = services
     app.add_middleware(AdminNoStoreMiddleware)
     app.add_middleware(ClientRequestLifetimeMiddleware)
