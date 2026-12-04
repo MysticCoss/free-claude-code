@@ -64,14 +64,16 @@ Free-tier availability and limits are controlled by each provider and may change
 macOS/Linux:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install.sh" | sh
+curl -fsSL "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.sh" | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install.ps1")))
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.ps1")))
 ```
+
+The installer installs this fork from the GitHub branch set by `FCC_UPDATE_REPO` and `FCC_UPDATE_BRANCH` (default `MysticCoss/free-claude-code@main`), the same source as [`fcc-update`](#update), with every dependency at the version pinned in the branch's `uv.lock`.
 
 When prompted, choose at least one coding agent and optionally enable [RTK](https://github.com/rtk-ai/rtk) + [Headroom](https://github.com/headroomlabs-ai/headroom) token optimization for supported agents.
 
@@ -521,13 +523,13 @@ macOS/Linux:
 Local Whisper on CPU or CUDA:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install.sh" | sh -s -- --voice-local
+curl -fsSL "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.sh" | sh -s -- --voice-local
 ```
 
 Local Whisper with CUDA 13.0:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install.sh" | sh -s -- --voice-local --torch-backend cu130
+curl -fsSL "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.sh" | sh -s -- --voice-local --torch-backend cu130
 ```
 
 Windows PowerShell:
@@ -535,13 +537,13 @@ Windows PowerShell:
 Local Whisper on CPU or CUDA:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install.ps1"))) -VoiceLocal
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.ps1"))) -VoiceLocal
 ```
 
 Local Whisper with CUDA 13.0:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install.ps1"))) -VoiceLocal -TorchBackend cu130
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.ps1"))) -VoiceLocal -TorchBackend cu130
 ```
 
 After installing local support, restart `fcc-server`. In **Admin UI → Messaging → Voice**, enable voice notes, select `cpu` or `cuda`, and choose the Whisper model. Local gated models need `HUGGINGFACE_API_KEY`.
@@ -562,10 +564,14 @@ fcc-update
 
 `fcc-update` installs this fork from the GitHub branch set by `FCC_UPDATE_REPO` and `FCC_UPDATE_BRANCH` (default `MysticCoss/free-claude-code@main`), the same source as the Admin UI's in-app update. If FCC is already up to date, the command stops. Otherwise, it shows the installed and available versions, downloads the branch, and checks that the new version installs and its server imports in a throwaway environment, without starting it. It installs the new version only when that check passes; otherwise the installed version stays. The dependencies installed are the versions pinned in the branch's `uv.lock`, the ones CI tests. If that lock is missing, cannot be read, needs a newer uv (`uv self update`), or leaves a dependency unpinned, nothing is installed. The update does not run the test suite; CI runs it on pull requests. If the version check fails, retry the command.
 
-An update keeps local voice (`voice_local`) when FCC has it. The installed version makes the update, and versions before 6.19.65+f2.2 remove local voice when they do, also when they update to a version that keeps it. To add it back once, stop all FCC commands and run:
+An update keeps local voice (`voice_local`) when FCC has it. The installed version makes the update, and versions before 6.19.65+f2.2 remove local voice when they do, also when they update to a version that keeps it. To add it back once, stop all FCC commands and re-run the installer with the local voice option, which pins every dependency to `uv.lock` as an update does:
 
-```sh
-uv tool install --force --refresh-package free-claude-code --no-sources --torch-backend cu130 "free-claude-code[voice_local]@https://github.com/MysticCoss/free-claude-code/archive/refs/heads/main.zip"
+```bash
+curl -fsSL "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.sh" | sh -s -- --voice-local --torch-backend cu130
+```
+
+```powershell
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install.ps1"))) -VoiceLocal -TorchBackend cu130
 ```
 
 `cu130` is the CUDA 13.0 build of PyTorch, the one that this fork's `uv.lock` pins; it needs an NVIDIA driver for CUDA 13.0 or later. Without one, and on macOS, use `cpu` instead. An update keeps the installed PyTorch build when the new version starts with it, which needs that build to offer the versions that the new version's `uv.lock` pins. Many do not: some CUDA builds lack the pinned PyTorch version, Linux CUDA builds other than `cu130` need other CUDA libraries, and Intel GPU builds (`xpu`) need libraries that the lock does not pin. The update then checks the new version with the CPU build of PyTorch and, if it starts, installs it with that build: local voice keeps working, on the CPU. `fcc-update` says so when it finishes, and so does the Admin UI's update panel once FCC runs again. To use the GPU again, reinstall with `cu130` as shown above. If the new version does not start with the CPU build either, nothing is installed.
@@ -579,13 +585,13 @@ If your installation does not have `fcc-update` yet, run the [installer](#instal
 To install or update only Muse Code:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install-muse.ps1")))
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/install-muse.ps1")))
 ```
 
 To remove the Muse Code copy installed by FCC, keeping its data:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/uninstall-muse.ps1")))
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/uninstall-muse.ps1")))
 ```
 
 Uninstalling FCC leaves Muse Code installed.
@@ -607,13 +613,13 @@ Stop every running FCC command and quit connected desktop/editor apps before uni
 macOS/Linux:
 
 ```bash
-curl -fsSL "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/uninstall.sh" | sh
+curl -fsSL "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/uninstall.sh" | sh
 ```
 
 Windows PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/uninstall.ps1")))
+& ([scriptblock]::Create((irm "https://raw.githubusercontent.com/MysticCoss/free-claude-code/main/scripts/uninstall.ps1")))
 ```
 
 ## Project Links

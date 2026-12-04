@@ -1,9 +1,14 @@
 #!/bin/sh
 set -eu
 
-# Filled from the selected release before installation; placeholders are for dry-run.
-PYTHON_VERSION="<release-python>"
-MIN_UV_VERSION="<release-uv-minimum>"
+# This fork installs one GitHub branch, the source that fcc-update and the Admin UI's
+# update install from as well: FCC_UPDATE_REPO and FCC_UPDATE_BRANCH, by default
+# MysticCoss/free-claude-code@main. It has no releases on PyPI or GitHub.
+FCC_DEFAULT_REPO="MysticCoss/free-claude-code"
+FCC_DEFAULT_BRANCH="main"
+# Filled from the branch's pyproject.toml before installation; placeholders are for dry-run.
+PYTHON_VERSION="<branch-python>"
+MIN_UV_VERSION="<branch-uv-minimum>"
 CLAUDE_INSTALL_URL="https://claude.ai/install.sh"
 CODEX_INSTALL_URL="https://chatgpt.com/codex/install.sh"
 PI_INSTALL_URL="https://pi.dev/install.sh"
@@ -25,7 +30,20 @@ FCC_COMMANDS="fcc-desktop fcc-server fcc-claude fcc-codex fcc-pi fcc-opencode fc
 dry_run=0
 update_only=0
 voice_local=0
-fcc_install_version=${FCC_INSTALL_VERSION:-}
+fcc_trimmed() {
+    fcc_trimmed_value=$1
+    while :; do case "$fcc_trimmed_value" in [[:space:]]*) fcc_trimmed_value=${fcc_trimmed_value#?} ;; *) break ;; esac; done
+    while :; do case "$fcc_trimmed_value" in *[[:space:]]) fcc_trimmed_value=${fcc_trimmed_value%?} ;; *) break ;; esac; done
+    printf '%s' "$fcc_trimmed_value"
+}
+# Read as fcc-update reads them: surrounding whitespace is ignored, and empty means the default.
+fcc_repo=$(fcc_trimmed "${FCC_UPDATE_REPO:-}")
+fcc_repo=${fcc_repo:-$FCC_DEFAULT_REPO}
+fcc_branch=$(fcc_trimmed "${FCC_UPDATE_BRANCH:-}")
+fcc_branch=${fcc_branch:-$FCC_DEFAULT_BRANCH}
+# The branch's [project] version, read with its toolchain; used by --update.
+fcc_branch_version=""
+fcc_source_root=""
 install_claude=1
 install_codex=1
 install_pi=1
@@ -69,11 +87,15 @@ Usage: install.sh [options]
 
 Installs or updates Free Claude Code and lets you choose which coding agents to install or verify.
 
+FCC comes from the GitHub branch set by FCC_UPDATE_REPO and FCC_UPDATE_BRANCH (default
+MysticCoss/free-claude-code@main), the source of fcc-update, with every dependency at the
+version pinned in that branch's uv.lock.
+
 Options:
   --voice-local            Install local Whisper voice transcription support.
   --torch-backend VALUE    Use a uv PyTorch backend, such as cu130. Requires local voice.
   --rtk-headroom           Install and configure RTK + Headroom token optimization.
-  --update                 Skip when FCC is already this release or newer.
+  --update                 Skip when FCC is already the branch's version or newer.
   --dry-run                Print commands without running them.
   --help                   Show this help text.
 USAGE
@@ -139,25 +161,29 @@ start_install_step() {
     fi
 }
 
+print_fcc_source_environment() {
+    if [ "$fcc_repo" != "$FCC_DEFAULT_REPO" ]; then
+        printf 'FCC_UPDATE_REPO='
+        shell_quote "$fcc_repo"
+        printf ' '
+    fi
+    if [ "$fcc_branch" != "$FCC_DEFAULT_BRANCH" ]; then
+        printf 'FCC_UPDATE_BRANCH='
+        shell_quote "$fcc_branch"
+        printf ' '
+    fi
+}
+
 print_installer_retry() {
     printf 'Retry: '
     if [ -f "$installer_path" ]; then
-        if [ -n "$fcc_install_version" ]; then
-            printf 'FCC_INSTALL_VERSION='
-            shell_quote "$fcc_install_version"
-            printf ' '
-        fi
+        print_fcc_source_environment
         printf 'sh '
         shell_quote "$installer_path"
     else
-        installer_ref=main
-        [ -z "$fcc_install_version" ] || installer_ref="v$fcc_install_version"
-        printf "curl -fsSL 'https://raw.githubusercontent.com/Alishahryar1/free-claude-code/%s/scripts/install.sh' | " "$installer_ref"
-        if [ -n "$fcc_install_version" ]; then
-            printf 'FCC_INSTALL_VERSION='
-            shell_quote "$fcc_install_version"
-            printf ' '
-        fi
+        # Validated before anything can fail, so both are safe inside single quotes.
+        printf "curl -fsSL 'https://raw.githubusercontent.com/%s/%s/scripts/install.sh' | " "$fcc_repo" "$fcc_branch"
+        print_fcc_source_environment
         printf 'sh -s --'
     fi
     [ "$voice_local" -eq 0 ] || printf ' --voice-local'
@@ -410,6 +436,9 @@ run() {
 cleanup() {
     if [ -n "$temporary_file" ] && [ -e "$temporary_file" ]; then
         rm -f "$temporary_file"
+    fi
+    if [ -n "$fcc_source_root" ] && [ -d "$fcc_source_root" ]; then
+        rm -rf "$fcc_source_root"
     fi
     if [ -n "$temporary_binary" ] && [ -e "$temporary_binary" ]; then
         rm -f "$temporary_binary"
@@ -1620,14 +1649,32 @@ parse_args() {
     done
 }
 
+fcc_repo_is_valid() {
+    # What fcc-update accepts (free_claude_code.core.updates): owner/repo, each of
+    # letters, digits, '.', '_', '-', neither starting nor ending with '.' or '-'.
+    case "$fcc_repo" in
+        */*/*|*[!A-Za-z0-9._/-]*|[-.]*|*[-.]|*[-.]/*|*/[-.]*) return 1 ;;
+        ?*/?*) return 0 ;;
+    esac
+    return 1
+}
+
+fcc_branch_is_valid() {
+    # Segments of letters, digits, '.', '_', '-' joined by '/', without '..'.
+    case "$fcc_branch" in
+        ""|/*|*/|*//*|*..*|*[!A-Za-z0-9._/-]*) return 1 ;;
+    esac
+    return 0
+}
+
 validate_args() {
-    if [ -n "$fcc_install_version" ]; then
-        case "$fcc_install_version" in
-            *[!0-9.]*) fail "FCC_INSTALL_VERSION must be a canonical major.minor.patch release." ;;
-        esac
-        printf '%s\n' "$fcc_install_version" | grep -Eq '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' ||
-            fail "FCC_INSTALL_VERSION must be a canonical major.minor.patch release."
-    fi
+    # Before any download: the branch to install, as fcc-update would accept it.
+    [ -z "${FCC_INSTALL_VERSION:-}" ] ||
+        fail "FCC_INSTALL_VERSION is not supported: this fork has no releases. The installer installs the branch set by FCC_UPDATE_REPO and FCC_UPDATE_BRANCH (default $FCC_DEFAULT_REPO@$FCC_DEFAULT_BRANCH)."
+    fcc_repo_is_valid ||
+        fail "FCC_UPDATE_REPO must be a GitHub 'owner/repo' slug (letters, digits, '.', '_', '-'), got '$fcc_repo'."
+    fcc_branch_is_valid ||
+        fail "FCC_UPDATE_BRANCH must be a git branch name made of letters, digits, '.', '_', '-' or '/', got '$fcc_branch'."
     if [ -n "$torch_backend" ] && [ "$voice_local" -ne 1 ]; then
         fail "--torch-backend requires --voice-local."
     fi
@@ -1639,18 +1686,78 @@ package_spec() {
     else
         printf '%s' 'free-claude-code'
     fi
-    if [ -n "$fcc_install_version" ]; then
-        printf '==%s' "$fcc_install_version"
-    elif [ "$dry_run" -eq 1 ]; then
-        printf '%s' '==<selected-release>'
+}
+
+fcc_archive_url() {
+    printf 'https://github.com/%s/archive/refs/heads/%s.zip' "$fcc_repo" "$fcc_branch"
+}
+
+extract_fcc_source() { # archive directory
+    if command -v unzip >/dev/null 2>&1; then
+        print_command unzip -q "$1" -d "$2"
+        unzip -q "$1" -d "$2"
+    else
+        print_command python3 -m zipfile -e "$1" "$2"
+        python3 -m zipfile -e "$1" "$2"
     fi
 }
 
 install_free_claude_code() {
+    # Installs the branch's source archive the way fcc-update and the Admin UI's
+    # update do (update_guardian.sh): every dependency pinned to the version in the
+    # branch's uv.lock, which CI tested. Left to resolve, uv would take the newest of
+    # each, and a new dependency release can break FCC before its lock moves to it.
     assert_no_fcc_processes_running
-    spec=$(package_spec)
+    package=$(package_spec)
+    archive_url=$(fcc_archive_url)
 
-    set -- uv tool install --refresh-package free-claude-code
+    if [ "$dry_run" -eq 1 ]; then
+        print_command curl -fsSL "$archive_url" -o "<temporary-archive>"
+        printf '+ extract the archive to <source>\n'
+        fcc_source="<source>"
+        fcc_lock="<lock>"
+        fcc_constraints="<constraints>"
+    else
+        fcc_source_root=$(mktemp -d "${TMPDIR:-/tmp}/fcc-source.XXXXXX") ||
+            fail "Unable to create a temporary directory for the FCC source."
+        print_command curl -fsSL "$archive_url" -o "$fcc_source_root/source.zip"
+        if curl -fsSL "$archive_url" -o "$fcc_source_root/source.zip"; then
+            :
+        else
+            status=$?
+            fail "Could not download the source of $fcc_repo@$fcc_branch (curl exit code $status)."
+        fi
+        [ -s "$fcc_source_root/source.zip" ] || fail "The source archive of $fcc_repo@$fcc_branch was empty."
+        mkdir "$fcc_source_root/source" || fail "Unable to create a directory for the FCC source."
+        extract_fcc_source "$fcc_source_root/source.zip" "$fcc_source_root/source" ||
+            fail "Could not extract the source archive of $fcc_repo@$fcc_branch."
+        fcc_source=""
+        for candidate in "$fcc_source_root/source"/*; do
+            [ -d "$candidate" ] || continue
+            [ -z "$fcc_source" ] || fail "The source archive of $fcc_repo@$fcc_branch did not contain exactly one source directory."
+            fcc_source=$candidate
+        done
+        [ -n "$fcc_source" ] || fail "The source archive of $fcc_repo@$fcc_branch did not contain exactly one source directory."
+        fcc_lock="$fcc_source_root/lock.txt"
+        fcc_constraints="$fcc_source_root/constraints.txt"
+    fi
+
+    # A lock that is missing, unreadable, or needs a newer uv stops the installation here.
+    run uv export --project "$fcc_source" --frozen --no-default-groups --all-extras \
+        --no-emit-project --no-hashes --format requirements.txt --color never --quiet \
+        --output-file "$fcc_lock"
+    # PyTorch comes from --torch-backend, not from the lock: each pin keeps its
+    # version without its local label (torch==2.14.1+cu130 becomes torch==2.14.1).
+    if [ "$dry_run" -eq 1 ]; then
+        printf '+ pin every dependency in %s, without local version labels, in %s\n' "$fcc_lock" "$fcc_constraints"
+    else
+        sed -E 's/^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;[:space:]]+)\+[^;[:space:]]+/\1/' "$fcc_lock" >"$fcc_constraints" ||
+            fail "The pins of the uv.lock of $fcc_repo@$fcc_branch could not be written."
+        grep -Eq '^[A-Za-z0-9][A-Za-z0-9._-]*==' "$fcc_constraints" ||
+            fail "The uv.lock of $fcc_repo@$fcc_branch pinned no dependencies."
+    fi
+
+    set -- uv tool install --force --refresh-package free-claude-code
     if [ "$(uname -s)" = "Darwin" ]; then
         # Keep interpreter discovery outside the caller's project. uv can select
         # an installed +gil build but needs the plain version to download it.
@@ -1662,10 +1769,17 @@ install_free_claude_code() {
     else
         set -- "$@" --python "$PYTHON_VERSION"
     fi
+    # Dependencies come from PyPI, and PyTorch from the index of --torch-backend, not
+    # from the branch's [tool.uv.sources]: fcc-update installs them from there too.
+    set -- "$@" --constraints "$fcc_constraints" --no-sources
     if [ -n "$torch_backend" ]; then
         set -- "$@" --torch-backend "$torch_backend"
     fi
-    run "$@" "$spec"
+    run "$@" "$package@$fcc_source"
+    if [ -n "$fcc_source_root" ]; then
+        rm -rf "$fcc_source_root"
+        fcc_source_root=""
+    fi
 }
 
 configure_and_verify_free_claude_code() {
@@ -1759,65 +1873,79 @@ installed_fcc_version() {
 }
 
 compare_fcc_versions() {
-    # Prints older, current, or newer for an installed version against a release.
-    printf '%s %s\n' "$1" "$2" | awk '
-        function parse(value, parts) {
-            if (!match(value, /^[0-9]+[.][0-9]+[.][0-9]+/)) return 0
-            split(substr(value, 1, RLENGTH), parts, ".")
-            parts[4] = substr(value, RLENGTH + 1)
-            return 1
+    # Prints older, current, or newer for an installed version against the branch's,
+    # by fcc-update's rule (free_claude_code.core.updates): the release segments
+    # decide first, then the fork revision (+f<major>.<minor>), and a version without
+    # one comes before every fork revision.
+    awk -v installed="$1" -v available="$2" '
+        function trimmed(value) {
+            sub(/^[ \t]+/, "", value)
+            sub(/[ \t]+$/, "", value)
+            return value
         }
-        {
-            if (!parse($1, installed) || !parse($2, release) || release[4] != "") exit 1
-            for (i = 1; i <= 3; i++) {
-                if (installed[i] + 0 > release[i] + 0) { print "newer"; exit }
-                if (installed[i] + 0 < release[i] + 0) { print "older"; exit }
+        function release_of(value) {
+            value = trimmed(value)
+            sub(/[+].*$/, "", value)
+            if (!match(value, /^[0-9]+([.][0-9]+)*/)) return ""
+            return substr(value, 1, RLENGTH)
+        }
+        function fork_of(value, label) {
+            value = trimmed(value)
+            if (index(value, "+") == 0) return ""
+            label = substr(value, index(value, "+") + 1)
+            if (label !~ /^f[0-9]+([.][0-9]+)*$/) return ""
+            return substr(label, 2)
+        }
+        function compare(left, right, left_parts, right_parts, left_count, right_count, i, width, a, b) {
+            left_count = split(left, left_parts, ".")
+            right_count = split(right, right_parts, ".")
+            width = (left_count > right_count) ? left_count : right_count
+            for (i = 1; i <= width; i++) {
+                a = (i <= left_count) ? (left_parts[i] + 0) : 0
+                b = (i <= right_count) ? (right_parts[i] + 0) : 0
+                if (a > b) return 1
+                if (a < b) return -1
             }
-            # Local and post builds follow the release; dev and pre-releases precede it.
-            if (installed[4] == "") print "current"
-            else if (installed[4] ~ /^([+]|[.]post)/) print "newer"
-            else print "older"
+            return 0
+        }
+        BEGIN {
+            installed_release = release_of(installed)
+            available_release = release_of(available)
+            if (installed_release == "" || available_release == "") exit 1
+            order = compare(installed_release, available_release)
+            if (order == 0) {
+                installed_fork = fork_of(installed)
+                available_fork = fork_of(available)
+                if (installed_fork != "" && available_fork != "") order = compare(installed_fork, available_fork)
+                else if (installed_fork != "") order = 1
+                else if (available_fork != "") order = -1
+            }
+            if (order > 0) print "newer"
+            else if (order < 0) print "older"
+            else print "current"
         }
     '
 }
 
 fcc_update_is_needed() {
     installed=$(installed_fcc_version) || return 0
-    comparison=$(compare_fcc_versions "$installed" "$fcc_install_version") || return 0
+    comparison=$(compare_fcc_versions "$installed" "$fcc_branch_version") || return 0
     case "$comparison" in
         current)
             printf 'FCC %s is already up to date.\n' "$installed"
             return 1
             ;;
         newer)
-            printf 'FCC %s is newer than the published version %s. No update needed.\n' "$installed" "$fcc_install_version"
+            printf 'FCC %s is newer than %s on %s@%s. No update needed.\n' "$installed" "$fcc_branch_version" "$fcc_repo" "$fcc_branch"
             return 1
             ;;
     esac
-    printf 'FCC update available: %s -> %s.\n' "$installed" "$fcc_install_version"
-}
-
-dispatch_release() {
-    release_base="https://github.com/Alishahryar1/free-claude-code/releases"
-    if [ -z "$fcc_install_version" ]; then
-        selected_url=$(curl -fsSL --max-time 10 --max-redirs 5 -o /dev/null -w '%{url_effective}' "$release_base/latest") ||
-            fail "Could not resolve the latest completed FCC release."
-        case "$selected_url" in
-            "$release_base/tag/v"[0-9]*) fcc_install_version=${selected_url#"$release_base/tag/v"} ;;
-            *) fail "GitHub returned an unexpected FCC release URL." ;;
-        esac
-        validate_args
-    fi
-    if ! selected_installer=$(curl -fsSL --max-time 10 --max-redirs 5 "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/v$fcc_install_version/scripts/install.sh") ||
-        [ -z "$selected_installer" ] || ! sh -n -c "$selected_installer"; then
-        print_installer_retry >&2
-        fail "Could not load the installer for FCC $fcc_install_version."
-    fi
-    FCC_INSTALL_VERSION=$fcc_install_version _FCC_INSTALLER_RELEASE=$fcc_install_version exec sh -c "$selected_installer" sh "$@"
+    printf 'FCC update available: %s -> %s.\n' "$installed" "$fcc_branch_version"
 }
 
 parse_toolchain_requirements() {
-    # Only the two supported scalar requirements in our own pyproject schema.
+    # Only the two supported scalar requirements in our own pyproject schema, and
+    # the project version that --update reads, left out when it cannot be read.
     awk -v single_quote="'" '
         BEGIN { number = "(0|[1-9][0-9]*)"; version = number "[.]" number "[.]" number }
         {
@@ -1829,6 +1957,17 @@ parse_toolchain_requirements() {
                 if (line ~ /^\[project\][ \t]*(#.*)?$/) section = "project"
                 if (line ~ /^\[tool\.uv\][ \t]*(#.*)?$/) section = "uv"
                 if (section != "" && ++sections[section] != 1) invalid = 1
+                next
+            }
+            if (section == "project" && line ~ /^version[ \t]*=/) {
+                candidate = line
+                sub(/^version[ \t]*=[ \t]*/, "", candidate)
+                candidate_quote = substr(candidate, 1, 1)
+                if ((candidate_quote == "\"" || candidate_quote == single_quote) &&
+                    candidate ~ ("^" candidate_quote "[0-9A-Za-z.+!_-]+" candidate_quote "[ \t]*(#.*)?$")) {
+                    project_version = substr(candidate, 2)
+                    sub(candidate_quote ".*$", "", project_version)
+                }
                 next
             }
             if ((section == "project" && line ~ /^requires-python[ \t]*=/) ||
@@ -1849,37 +1988,36 @@ parse_toolchain_requirements() {
         }
         END {
             if (invalid || keys["project"] != 1 || keys["uv"] != 1) exit 1
-            print values["project"], values["uv"]
+            print values["project"], values["uv"], project_version
         }
     '
 }
 
 load_toolchain() {
-    metadata_url="https://raw.githubusercontent.com/Alishahryar1/free-claude-code/v$fcc_install_version/pyproject.toml"
+    metadata_url="https://raw.githubusercontent.com/$fcc_repo/$fcc_branch/pyproject.toml"
     if ! toolchain_text=$(curl -fsSL --max-time 10 --max-redirs 5 "$metadata_url"); then
         print_installer_retry >&2
-        fail "Could not fetch toolchain requirements for FCC $fcc_install_version."
+        fail "Could not fetch toolchain requirements for FCC from $fcc_repo@$fcc_branch."
     fi
     if ! toolchain_versions=$(printf '%s\n' "$toolchain_text" | parse_toolchain_requirements); then
         print_installer_retry >&2
-        fail "Invalid Python or uv requirement in FCC $fcc_install_version pyproject.toml."
+        fail "Invalid Python or uv requirement in the pyproject.toml of $fcc_repo@$fcc_branch."
     fi
-    PYTHON_VERSION=${toolchain_versions%% *}
-    MIN_UV_VERSION=${toolchain_versions#* }
+    # Three words, the last of them possibly empty: none holds a space.
+    # shellcheck disable=SC2086
+    set -- $toolchain_versions
+    PYTHON_VERSION=$1
+    MIN_UV_VERSION=$2
+    fcc_branch_version=${3:-}
 }
 
 parse_args "$@"
 validate_args
 if [ "$dry_run" -eq 0 ]; then
-    # Consume this invocation's handoff before any prerequisite processes run.
-    installer_release=${_FCC_INSTALLER_RELEASE:-}
-    [ -z "$installer_release" ] || [ "$installer_release" = "$fcc_install_version" ] || fail "Invalid FCC release handoff."
-    unset _FCC_INSTALLER_RELEASE
-    [ -n "$installer_release" ] || dispatch_release "$@"
+    load_toolchain
     if [ "$update_only" -eq 1 ] && ! fcc_update_is_needed; then
         exit 0
     fi
-    load_toolchain
 fi
 initialize_install_log
 if [ "$dry_run" -eq 0 ]; then install_report_started=1; fi
@@ -1946,6 +2084,9 @@ if [ "$install_claude" -eq 1 ] || [ "$install_opencode" -eq 1 ] || [ "$install_h
 fi
 require_command sh
 require_command mktemp
+if ! command -v unzip >/dev/null 2>&1 && ! command -v python3 >/dev/null 2>&1; then
+    fail "Installing Free Claude Code needs unzip (or python3) to extract its source archive."
+fi
 if [ "$enable_rtk_headroom" -eq 1 ] && ! command -v rtk >/dev/null 2>&1; then
     require_command tar
     if [ "$dry_run" -eq 0 ] &&

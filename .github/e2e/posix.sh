@@ -159,30 +159,38 @@ unpack() { # url, folder: sets SRC to the source folder in it
     mkdir -p "$AREA/$2" && unzip -q "$AREA/$2.zip" -d "$AREA/$2" || fatal "$1 could not be extracted"
     SRC="$(find "$AREA/$2" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 }
+install_pinned() { # python, source folder, log: as FCC's installer does, every dependency at its uv.lock version
+    # Unpinned, uv takes the newest of each, and a dependency released since the
+    # source was tested can break it before the update under test even starts.
+    run uv export --project "$2" --frozen --no-default-groups --all-extras --no-emit-project --no-hashes \
+        --format requirements.txt --color never --quiet --output-file "$AREA/$3-lock.txt" >"$OUT/$3-export.txt" 2>&1 ||
+        fatal "the uv.lock of $2 could not be exported: $(tail -3 "$OUT/$3-export.txt")"
+    sed -E 's/^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;[:space:]]+)\+[^;[:space:]]+/\1/' "$AREA/$3-lock.txt" >"$AREA/$3-constraints.txt" ||
+        fatal "the pins of $2 could not be written"
+    run uv tool install --python "$1" --constraints "$AREA/$3-constraints.txt" --no-sources "free-claude-code@$2" >"$OUT/$3.txt" 2>&1
+}
 install_old() { # the branch itself, with a lower version
     log "installing the branch as $OLD"
     unpack "https://github.com/$REPO/archive/refs/heads/$BRANCH.zip" old
     src="$SRC"
     grep -q "^version = \"$TARGET\"\$" "$src/pyproject.toml" || fatal "the branch archive is not $TARGET: $(grep -m1 '^version = ' "$src/pyproject.toml")"
     set_version "$src/pyproject.toml" "$OLD"
-    run uv tool install --python "$PYTHON" "free-claude-code@$src" >"$OUT/install-old.txt" 2>&1 || fatal "installing the old build failed: $(tail -3 "$OUT/install-old.txt")"
+    install_pinned "$PYTHON" "$src" install-old || fatal "installing the old build failed: $(tail -3 "$OUT/install-old.txt")"
     version_is before "$OLD"
 }
 install_published() {
     archive="https://github.com/$PUBLISHED_REPO/archive/$PUBLISHED_REF.zip"
+    unpack "$archive" published
+    src="$SRC"
     if [ -z "$PUBLISHED_AS" ]; then
         log "installing $PUBLISHED_REF, $PUBLISHED"
-        run uv tool install --python "$PUBLISHED_PYTHON" "free-claude-code@$archive" >"$OUT/install-published.txt" 2>&1 ||
-            fatal "installing the published version failed: $(tail -3 "$OUT/install-published.txt")"
     else
         # The branch has no newer version: what is installed gets a lower one.
         log "installing $PUBLISHED_REF as $PUBLISHED_AS"
-        unpack "$archive" published
-        src="$SRC"
         set_version "$src/pyproject.toml" "$PUBLISHED_AS"
-        run uv tool install --python "$PUBLISHED_PYTHON" "free-claude-code@$src" >"$OUT/install-published.txt" 2>&1 ||
-            fatal "installing the published version failed: $(tail -3 "$OUT/install-published.txt")"
     fi
+    install_pinned "$PUBLISHED_PYTHON" "$src" install-published ||
+        fatal "installing the published version failed: $(tail -3 "$OUT/install-published.txt")"
     version_is published "$PUBLISHED"
 }
 offered() { # GitHub's raw cache may still serve an older pyproject.toml for a while
