@@ -1,0 +1,128 @@
+# The fork's release gate (this workflow exists only in the fork).
+#
+# The fork releases by merging into main: every installation updates itself from
+# main's source archive. So a green "Release gate" check means that merging the
+# pull request ships it:
+#   * the branch already holds main, so main becomes exactly what was tested;
+#   * a change to what gets installed comes with a version that main's updater
+#     sees as newer, in the form <upstream>+fX.Y (Fork version policy);
+#   * on fresh GitHub-hosted machines, installations of main (and of the oldest
+#     fork release that still updates itself) update themselves to the branch
+#     and then serve real requests; when the update path changes, installations
+#     of the branch itself update themselves too, with the branch's own code.
+# Branch protection: require "Release gate" next to the checks of CI.
+
+name: Release gate
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: release-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Fork version policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      run: ${{ steps.plan.outputs.run }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      target: ${{ steps.plan.outputs.target }}
+      python: ${{ steps.plan.outputs.python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up CI environment
+        id: environment
+        uses: ./.github/actions/ci-environment
+        with:
+          runner-label: ubuntu-latest
+          lookup-only: "true"
+          sync-dependencies: "false"
+
+      - name: Check the version and plan the end-to-end scenarios
+        id: plan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          CI_PYTHON: ${{ steps.environment.outputs.python-version }}
+        run: uv run --no-project --python "$CI_PYTHON" python -I .github/e2e/plan.py
+
+  e2e:
+    name: e2e (${{ matrix.name }})
+    needs: plan
+    if: needs.plan.outputs.run == 'true'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      E2E_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      E2E_BRANCH: ${{ github.event.pull_request.head.ref }}
+      E2E_TARGET: ${{ needs.plan.outputs.target }}
+      E2E_PYTHON: ${{ needs.plan.outputs.python }}
+      E2E_PUBLISHED_REPO: ${{ github.repository }}
+      E2E_PUBLISHED_REF: ${{ matrix.published_ref }}
+      E2E_PUBLISHED_VERSION: ${{ matrix.published_version }}
+      E2E_PUBLISHED_AS: ${{ matrix.published_as }}
+      E2E_PUBLISHED_PYTHON: ${{ matrix.published_python }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Run the scenario
+        if: runner.os != 'Windows'
+        env:
+          SCRIPT: ${{ matrix.script }}
+          SCENARIO: ${{ matrix.scenario }}
+        run: /bin/bash ".github/e2e/$SCRIPT" "$SCENARIO"
+
+      # cmd, not the default PowerShell 7: its module path would leak into Windows PowerShell.
+      - name: Run the scenario (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          SCENARIO: ${{ matrix.scenario }}
+        run: powershell.exe -NoProfile -ExecutionPolicy Bypass -File .github\e2e\run.ps1 -Scenario %SCENARIO%
+
+      - name: Keep the logs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: e2e-${{ strategy.job-index }}-${{ matrix.scenario }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.os == 'Windows' && 'C:\fcc\out' || format('{0}/fcc/out', runner.temp) }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  gate:
+    name: Release gate
+    needs: [plan, e2e]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the version policy and every end-to-end scenario
+        env:
+          PLAN: ${{ needs.plan.result }}
+          RUN: ${{ needs.plan.outputs.run }}
+          E2E: ${{ needs.e2e.result }}
+        run: |
+          echo "Fork version policy: $PLAN; end-to-end needed: ${RUN:-unknown}; end-to-end: $E2E"
+          test "$PLAN" = success
+          if [ "$RUN" = true ]; then test "$E2E" = success; else test "$E2E" = skipped; fi
