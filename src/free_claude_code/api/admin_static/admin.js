@@ -1836,13 +1836,14 @@ function updateHintText(data) {
   if (data.last_error) {
     return `The last update attempt failed (${data.last_error}). It was rolled back to ${data.current_version} semantics: fix the cause and try again.`;
   }
+  const note = data.last_note ? ` ${data.last_note}` : "";
   if (data.update_available) {
-    return `FCC ${data.latest_version} is available. Update to install and relaunch automatically.`;
+    return `FCC ${data.latest_version} is available. Update to install and relaunch automatically.${note}`;
   }
   if (data.latest_version) {
-    return `FCC ${data.current_version} is up to date with ${data.repo}@${data.branch}.`;
+    return `FCC ${data.current_version} is up to date with ${data.repo}@${data.branch}.${note}`;
   }
-  return "Check the configured GitHub source to see whether a newer FCC version exists.";
+  return `Check the configured GitHub source to see whether a newer FCC version exists.${note}`;
 }
 
 function renderUpdatePanel(data) {

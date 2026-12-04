@@ -609,7 +609,7 @@ wheels = [
 
 [[package]]
 name = "free-claude-code"
-version = "6.19.65+f2.2"
+version = "6.19.65+f2.3"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },

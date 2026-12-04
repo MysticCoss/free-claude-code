@@ -165,6 +165,38 @@ def test_snapshot_surfaces_last_error(tmp_path: Path, installed_version: str) ->
     assert snapshot["last_error"] == "the startup check failed"
 
 
+@pytest.mark.parametrize(
+    ("stage", "note"),
+    [
+        ("done", "Local voice now runs on the CPU."),
+        # Only an update that went through has something to add.
+        ("error", None),
+        ("installing", None),
+    ],
+)
+def test_snapshot_surfaces_the_note_of_the_last_update(
+    tmp_path: Path, installed_version: str, stage: str, note: str | None
+) -> None:
+    """FCC is stopped while its update runs: the Admin UI shows the note after."""
+
+    progress = tmp_path / "progress.json"
+    progress.write_text(
+        json.dumps(
+            {
+                "stage": stage,
+                "note": "Local voice now runs on the CPU.",
+                "updated_ts": time.time(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    service = _service(tmp_path, SpawnRecorder())
+
+    snapshot = service.snapshot(_settings())
+
+    assert snapshot["last_note"] == note
+
+
 @pytest.mark.asyncio
 async def test_check_fetches_remote_version_and_caches_it(
     tmp_path: Path, installed_version: str, no_network: list[str]
@@ -1124,11 +1156,34 @@ _NO_LOCK = (
 )
 
 
+def _cpu_fallback_note(kept: str, check_err: Path | str) -> str:
+    """What the Admin UI shows after an update that fell back to the CPU build."""
+
+    return (
+        "Local voice now runs on the CPU: the last update installed the CPU build of"
+        f" PyTorch, since the new version did not start with {kept} (see {check_err})."
+        " The README's Update section shows how to reinstall FCC with another build."
+    )
+
+
+# What uv says when the pins leave no version of the PyTorch build that FCC has.
+_NO_SOLUTION = "error: No solution found when resolving tool dependencies"
+# What the startup check says when that build brings what the pins lack, as the
+# Intel GPU build does.
+_UNPINNED = (
+    f"{update_startup_check.UNPINNED}, which may be out of date: intel-sycl-rt 2025.1"
+)
+# A failure that says nothing against the build.
+_DOWNLOAD_FAILED = "error: Request failed after 3 retries"
+
+
 def _run_win32_guardian(
     tmp_path: Path,
     *,
     module_path: str | None = None,
     check_exit: int = 0,
+    check_errors: tuple[str, ...] = (),
+    retry_exit: int = 0,
     check_seconds: int = 0,
     check_timeout: int | None = None,
     export_exit: int = 0,
@@ -1139,9 +1194,11 @@ def _run_win32_guardian(
     """Run a whole update on a local archive with a stub uv.
 
     The stub's export of the lock writes ``_EXPORTED_LOCK`` and the lines
-    ``export_errors``, and exits with ``export_exit``. Its startup check takes
-    about ``check_seconds`` and exits with ``check_exit``. Returns the
-    guardian's exit code, its final state and every call to uv.
+    ``export_errors``, and exits with ``export_exit``. Its first startup check
+    writes the lines ``check_errors``, takes about ``check_seconds`` and exits
+    with ``check_exit``; any later one copies the progress file to
+    ``tools/retry-progress.json`` and exits with ``retry_exit`` at once.
+    Returns the guardian's exit code, its final state and every call to uv.
     """
 
     archive = tmp_path / "archive.zip"
@@ -1158,8 +1215,16 @@ def _run_win32_guardian(
     (tools / "uv.cmd").write_text(
         '@>>"%~dp0calls.txt" echo %*\n'
         '@if "%1"=="export" goto export\n'
-        f'@if "%1 %2"=="tool run" ({wait}exit /b {check_exit})\n'
+        '@if "%1 %2"=="tool run" goto check\n'
         "@exit /b 0\n"
+        ":check\n"
+        '@if exist "%~dp0checked" goto retry\n'
+        '@type nul >"%~dp0checked"\n'
+        + "".join(f"@>&2 echo {line}\n" for line in check_errors)
+        + f"@{wait}exit /b {check_exit}\n"
+        ":retry\n"
+        '@copy /y "%~dp0..\\progress.json" "%~dp0retry-progress.json" >nul\n'
+        f"@exit /b {retry_exit}\n"
         ":export\n"
         '@copy /y "%~dp0exported.txt" "%~dp0..\\work\\lock.txt" >nul\n'
         + "".join(f"@>&2 echo {line}\n" for line in export_errors)
@@ -1297,6 +1362,7 @@ def test_win32_guardian_keeps_the_extras_and_pytorch_build(tmp_path: Path) -> No
     kept = " --no-sources --torch-backend cpu "
     assert f"{kept}--from free-claude-code[a,voice-local]@" in check
     assert f"{kept}free-claude-code[a,voice-local]@" in install
+    assert "note" not in state
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
@@ -1328,11 +1394,34 @@ def test_win32_guardian_installs_nothing_without_a_usable_lock(
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
-def test_win32_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
-    exit_code, state, calls = _run_win32_guardian(tmp_path, check_exit=3)
+@pytest.mark.parametrize(
+    ("extras", "torch_backend", "error"),
+    [
+        ("", "", _NO_SOLUTION),
+        # The CPU build already, or no PyTorch to change: no second check.
+        ("voice-local", "cpu", _NO_SOLUTION),
+        ("", "cu132", _NO_SOLUTION),
+        # Nor after a failure that says nothing against the build: the CPU
+        # build would take the GPU away for nothing.
+        ("voice-local", "cu132", _DOWNLOAD_FAILED),
+    ],
+)
+def test_win32_guardian_installs_nothing_after_a_failed_check(
+    tmp_path: Path, extras: str, torch_backend: str, error: str
+) -> None:
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path,
+        check_exit=3,
+        check_errors=(error,),
+        extras=extras,
+        torch_backend=torch_backend,
+    )
 
     assert (exit_code, state["stage"]) == (1, "error"), state
-    assert "startup check failed (exit 3)" in str(state["error"])
+    assert state["error"] == (
+        "The new version's startup check failed (exit 3). Nothing was installed;"
+        f" see {tmp_path / 'work' / 'check.err'}"
+    )
     assert [call.split()[:2] for call in calls] == [
         ["export", "--project"],
         ["tool", "run"],
@@ -1340,11 +1429,99 @@ def test_win32_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) ->
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+@pytest.mark.parametrize(
+    ("torch_backend", "kept", "first", "error"),
+    [
+        (
+            "cu132",
+            "the cu132 build of PyTorch",
+            " --torch-backend cu132 --from ",
+            _NO_SOLUTION,
+        ),
+        ("", "PyTorch from PyPI", " --no-sources --from ", _NO_SOLUTION),
+        ("xpu", "the xpu build of PyTorch", " --torch-backend xpu --from ", _UNPINNED),
+    ],
+    ids=["cuda", "pypi", "intel"],
+)
+def test_win32_guardian_falls_back_to_the_cpu_build_of_pytorch(
+    tmp_path: Path, torch_backend: str, kept: str, first: str, error: str
+) -> None:
+    """A build that the new uv.lock cannot use, such as a Linux CUDA build whose
+    libraries it pins at other versions: local voice goes on, on the CPU.
+    """
+
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path,
+        check_exit=1,
+        check_errors=(error,),
+        extras="voice-local",
+        torch_backend=torch_backend,
+    )
+
+    assert (exit_code, state["stage"]) == (0, "done"), state
+    work = tmp_path / "work"
+    _export, check, retry, install = calls
+    assert f"{first}free-claude-code[voice-local]@" in check
+    cpu = " --no-sources --torch-backend cpu "
+    assert f"{cpu}--from free-claude-code[voice-local]@" in retry
+    assert f"{cpu}free-claude-code[voice-local]@" in install
+    retrying = load_json_value(
+        (tmp_path / "tools" / "retry-progress.json").read_text(encoding="utf-8")
+    )
+    assert isinstance(retrying, dict)
+    assert (retrying["stage"], retrying["message"]) == (
+        "checking",
+        f"The new version's startup check failed with {kept};"
+        " checking with the CPU build...",
+    )
+    assert state["message"] == (
+        "Installed version 5.23.0 with the CPU build of PyTorch, since its startup"
+        f" check failed with {kept} (see {work / 'check.err'}). Relaunching..."
+    )
+    assert state["note"] == _cpu_fallback_note(kept, work / "check.err")
+    assert (work / "check-cpu.out").is_file()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
+def test_win32_guardian_installs_nothing_when_the_cpu_build_fails_too(
+    tmp_path: Path,
+) -> None:
+    exit_code, state, calls = _run_win32_guardian(
+        tmp_path,
+        check_exit=1,
+        check_errors=(_NO_SOLUTION,),
+        retry_exit=4,
+        extras="voice-local",
+        torch_backend="cu132",
+    )
+
+    assert (exit_code, state["stage"]) == (1, "error"), state
+    work = tmp_path / "work"
+    assert state["error"] == (
+        "The new version's startup check failed (exit 1) with the cu132 build of"
+        " PyTorch, and failed (exit 4) with the CPU build. Nothing was installed;"
+        f" see {work / 'check.err'} and {work / 'check-cpu.err'}"
+    )
+    assert [call.split()[:2] for call in calls] == [
+        ["export", "--project"],
+        ["tool", "run"],
+        ["tool", "run"],
+    ]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="PowerShell update guardian")
 def test_win32_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> None:
+    """Nor does a check with the CPU build follow: it could take as long."""
+
     started = time.monotonic()
 
     exit_code, state, calls = _run_win32_guardian(
-        tmp_path, check_seconds=60, check_timeout=2
+        tmp_path,
+        check_errors=(_NO_SOLUTION,),
+        check_seconds=60,
+        check_timeout=2,
+        extras="voice-local",
+        torch_backend="cu132",
     )
 
     assert (exit_code, state["stage"]) == (1, "error"), state
@@ -1463,6 +1640,7 @@ _POSIX_GUARDIAN_TOOLS = (
     "dirname",
     "env",
     "find",
+    "grep",
     "gzip",
     "head",
     "mkdir",
@@ -1777,6 +1955,7 @@ def test_posix_guardian_keeps_the_extras_and_pytorch_build(tmp_path: Path) -> No
     assert f"{kept}--from free-claude-code[a,voice-local]@" in check
     assert f"{kept}free-claude-code[a,voice-local]@" in install
     assert "installing: Installing free-claude-code[a,voice-local] from " in output
+    assert "note" not in state
 
 
 @_POSIX_ONLY
@@ -1813,12 +1992,113 @@ def test_posix_guardian_installs_nothing_without_a_usable_lock(
 
 
 @_POSIX_ONLY
-def test_posix_guardian_installs_nothing_after_a_failed_check(tmp_path: Path) -> None:
-    state, calls, path, output = _run_posix_guardian(tmp_path, check="exit 3\n")
+@pytest.mark.parametrize(
+    ("extras", "torch_backend", "error"),
+    [
+        ("", "", _NO_SOLUTION),
+        # The CPU build already, or no PyTorch to change: no second check.
+        ("voice-local", "cpu", _NO_SOLUTION),
+        ("", "cu132", _NO_SOLUTION),
+        # Nor after a failure that says nothing against the build: the CPU
+        # build would take the GPU away for nothing.
+        ("voice-local", "cu132", _DOWNLOAD_FAILED),
+    ],
+)
+def test_posix_guardian_installs_nothing_after_a_failed_check(
+    tmp_path: Path, extras: str, torch_backend: str, error: str
+) -> None:
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path,
+        check=f'echo "{error}" >&2\nexit 3\n',
+        extras=extras,
+        torch_backend=torch_backend,
+    )
 
     assert state["stage"] == "error", output
-    assert "startup check failed (exit 3)" in str(state["error"])
+    assert state["error"] == (
+        "The new version's startup check failed (exit 3). Nothing was installed;"
+        f" see {tmp_path}/work/check.err"
+    )
     assert len(calls) == 2, calls
+    assert path == str(tmp_path / "system")
+
+
+# A startup check that fails with ``{error}`` with any PyTorch but the CPU
+# build, which exits with ``{cpu}``.
+_FAILS_BUT_ON_THE_CPU = (
+    'case "$*" in *" --torch-backend cpu "*) exit {cpu} ;; esac\n'
+    'echo "{error}" >&2\nexit 1\n'
+)
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize(
+    ("torch_backend", "kept", "first", "error"),
+    [
+        (
+            "cu132",
+            "the cu132 build of PyTorch",
+            " --torch-backend cu132 --from ",
+            _NO_SOLUTION,
+        ),
+        ("", "PyTorch from PyPI", " --no-sources --from ", _NO_SOLUTION),
+        ("xpu", "the xpu build of PyTorch", " --torch-backend xpu --from ", _UNPINNED),
+    ],
+    ids=["cuda", "pypi", "intel"],
+)
+def test_posix_guardian_falls_back_to_the_cpu_build_of_pytorch(
+    tmp_path: Path, torch_backend: str, kept: str, first: str, error: str
+) -> None:
+    """A build that the new uv.lock cannot use, such as a Linux CUDA build whose
+    libraries it pins at other versions: local voice goes on, on the CPU.
+    """
+
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path,
+        check=_FAILS_BUT_ON_THE_CPU.format(cpu=0, error=error),
+        extras="voice-local",
+        torch_backend=torch_backend,
+    )
+
+    assert state["stage"] == "done", output
+    work = tmp_path / "work"
+    _export, check, retry, install = calls
+    assert f"{first}free-claude-code[voice-local]@" in check
+    cpu = " --no-sources --torch-backend cpu "
+    assert f"{cpu}--from free-claude-code[voice-local]@" in retry
+    assert f"{cpu}free-claude-code[voice-local]@" in install
+    assert (
+        f"checking: The new version's startup check failed with {kept};"
+        " checking with the CPU build..."
+    ) in output
+    assert state["message"] == (
+        "Installed version 5.23.0 with the CPU build of PyTorch, since its startup"
+        f" check failed with {kept} (see {work}/check.err). Relaunching..."
+    )
+    assert state["note"] == _cpu_fallback_note(kept, f"{work}/check.err")
+    assert (work / "check-cpu.out").is_file()
+    assert path == str(tmp_path / "system")
+
+
+@_POSIX_ONLY
+def test_posix_guardian_installs_nothing_when_the_cpu_build_fails_too(
+    tmp_path: Path,
+) -> None:
+    state, calls, path, output = _run_posix_guardian(
+        tmp_path,
+        check=_FAILS_BUT_ON_THE_CPU.format(cpu=4, error=_NO_SOLUTION),
+        extras="voice-local",
+        torch_backend="cu132",
+    )
+
+    assert state["stage"] == "error", output
+    work = tmp_path / "work"
+    assert state["error"] == (
+        "The new version's startup check failed (exit 1) with the cu132 build of"
+        " PyTorch, and failed (exit 4) with the CPU build. Nothing was installed;"
+        f" see {work}/check.err and {work}/check-cpu.err"
+    )
+    assert len(calls) == 3, calls
     assert path == str(tmp_path / "system")
 
 
@@ -1841,14 +2121,19 @@ def test_posix_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> Non
     """A stock Mac has no `timeout`; the guardian keeps the time itself.
 
     All of the check ends, even what ignores TERM: it would go on using the
-    update folder.
+    update folder. Nor does a check with the CPU build follow: it could take as
+    long.
     """
 
     ready = tmp_path / "ready"
     started = time.monotonic()
 
     state, calls, path, output = _run_posix_guardian(
-        tmp_path, check=_stuck_check(ready), check_timeout=2
+        tmp_path,
+        check=f'echo "{_NO_SOLUTION}" >&2\n' + _stuck_check(ready),
+        check_timeout=2,
+        extras="voice-local",
+        torch_backend="cu132",
     )
 
     assert state["stage"] == "error", output
