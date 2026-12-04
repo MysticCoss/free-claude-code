@@ -99,7 +99,7 @@ from free_claude_code.providers.request_correction import (
 
 from .behavior import OpenAIChatBehavior
 from .gemini_output import GeminiChatStreamOutput
-from .media_support import TextOnlyModels
+from .media_support import TextOnlyModels, declares_no_image_input
 from .native_output import NativeChatStreamOutput
 from .output_cap import OutputCapMemory
 from .presentation import (
@@ -366,7 +366,7 @@ class OpenAIChatTransport:
         body, replaced = self._text_only.strip(body)
         if replaced:
             logger.warning(
-                "{}_REQUEST: model {} rejected media earlier; replaced {} media "
+                "{}_REQUEST: model {} does not accept media; replaced {} media "
                 "part(s) with a note. The model will not see them.",
                 self._provider_name,
                 body.get("model"),
@@ -645,6 +645,13 @@ class OpenAIChatTransport:
         """Run one Chat request through the shared attempt loop."""
         tag = self._provider_name
         req_tag = f" request_id={call.request_id}" if call.request_id else ""
+        if declares_no_image_input(call.model_info):
+            # The catalog says this model takes text only: strip media before
+            # the first send instead of waiting for an upstream rejection,
+            # which some gateways word too generically to recognize.
+            model = body.get("model")
+            if isinstance(model, str):
+                self._text_only.learn(model)
         aliases = self._behavior.tool_argument_aliases(body)
         output_reasoning = call.reasoning.output_enabled
 

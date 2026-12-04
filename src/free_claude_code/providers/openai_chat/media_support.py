@@ -15,6 +15,8 @@ from typing import Any
 
 import openai
 
+from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.core.model_capabilities import ModelInputModality
 from free_claude_code.providers.request_correction import Proposal, Rejection
 
 _MEDIA_KINDS = {
@@ -40,6 +42,17 @@ def omitted_media_note(kind: str) -> str:
         f"[{kind} omitted: this model cannot accept {kind} input. "
         f"Tell the user the {kind} was not seen.]"
     )
+
+
+def declares_no_image_input(model_info: ProviderModelInfo | None) -> bool:
+    """Whether the catalog says this model takes no image input.
+
+    Unknown modalities (``None``) are not a declaration, so media is kept and
+    only a recognized upstream rejection strips it.
+    """
+    if model_info is None or model_info.input_modalities is None:
+        return False
+    return ModelInputModality.IMAGE not in model_info.input_modalities
 
 
 def is_media_rejection(error: Exception) -> bool:

@@ -8,8 +8,11 @@ import pytest
 
 from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.openai_chat import ChatToolResultImages
+from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.core.model_capabilities import ModelInputModality
 from free_claude_code.providers.openai_chat.media_support import (
     TextOnlyModels,
+    declares_no_image_input,
     is_media_rejection,
     omitted_media_note,
     without_media,
@@ -166,6 +169,26 @@ def test_correction_teaches_only_the_rejected_model() -> None:
     proposal.lesson.apply()
     assert memory.strip(rejected) == (proposal.body, 1)
     assert memory.strip(other) == (other, 0)
+
+
+@pytest.mark.parametrize(
+    ("modalities", "expected"),
+    [
+        (frozenset({ModelInputModality.TEXT}), True),
+        (frozenset({ModelInputModality.TEXT, ModelInputModality.IMAGE}), False),
+        (None, False),
+    ],
+)
+def test_only_a_declared_text_only_catalog_strips_ahead(
+    modalities: frozenset[ModelInputModality] | None, expected: bool
+) -> None:
+    info = ProviderModelInfo(model_id="p/m", input_modalities=modalities)
+
+    assert declares_no_image_input(info) is expected
+
+
+def test_missing_model_info_is_not_a_declaration() -> None:
+    assert declares_no_image_input(None) is False
 
 
 def test_correction_without_media_proposes_nothing() -> None:
