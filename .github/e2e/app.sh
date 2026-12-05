@@ -86,7 +86,8 @@ finish() {
     /usr/sbin/screencapture -x "$OUT/screen-at-the-end.png" 2>/dev/null
     for file in "$HOME/.fcc/update/progress.json" "$HOME/.fcc/tmp/update/guardian.log" "$HOME/.fcc/tmp/update/install.err" \
         "$HOME/.fcc/tmp/update/app.out" "$HOME/.fcc/tmp/update/pytest.err" "$HOME/.fcc/tmp/update/export.err" "$HOME/.fcc/tmp/update/check.out" \
-        "$HOME/.fcc/tmp/update/check.err" "$OUT/install-old.txt" "$OUT/install-published.txt" "$OUT/app.stderr"; do
+        "$HOME/.fcc/tmp/update/check.err" "$OUT/install-old-export.txt" "$OUT/install-old.txt" \
+        "$OUT/install-published-export.txt" "$OUT/install-published.txt" "$OUT/app.stderr"; do
         [ -f "$file" ] && { echo "::group::$(basename "$file") (last 30 lines)"; tail -30 "$file" | cut -c1-300; echo "::endgroup::"; }
     done
     if [ -f "$HOME/.fcc/tmp/update/pytest.out" ]; then
@@ -156,29 +157,36 @@ install_uv() {
     # Not by calling git: that alone opens the dialog which the end checks for.
     if terminal xcode-select -p >/dev/null 2>&1; then check "Git does not work on this Mac" 0; else check "Git does not work on this Mac" 1; fi
 }
-install_fcc() { # spec, python, log
-    terminal uv tool install --managed-python --python "$2" "$1" >"$OUT/$3.txt" 2>&1 || fatal "installing $1 failed: $(tail -3 "$OUT/$3.txt")"
+install_fcc() { # source folder, python, log: as FCC's installer does, every dependency at its uv.lock version
+    # Unpinned, uv takes the newest of each, and a dependency released since the
+    # source was tested can break it before the update under test even starts.
+    terminal uv export --project "$1" --frozen --no-default-groups --all-extras --no-emit-project --no-hashes \
+        --format requirements.txt --color never --quiet --output-file "$AREA/$3-lock.txt" >"$OUT/$3-export.txt" 2>&1 ||
+        fatal "the uv.lock of $1 could not be exported: $(tail -3 "$OUT/$3-export.txt")"
+    sed -E 's/^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;[:space:]]+)\+[^;[:space:]]+/\1/' "$AREA/$3-lock.txt" >"$AREA/$3-constraints.txt" ||
+        fatal "the pins of $1 could not be written"
+    terminal uv tool install --managed-python --python "$2" --constraints "$AREA/$3-constraints.txt" --no-sources \
+        "free-claude-code@$1" >"$OUT/$3.txt" 2>&1 || fatal "installing $1 failed: $(tail -3 "$OUT/$3.txt")"
 }
 install_old() { # the branch itself, with a lower version
     log "installing the branch as $OLD"
     unpack "https://github.com/$REPO/archive/refs/heads/$BRANCH.zip" old
     grep -q "^version = \"$TARGET\"\$" "$SRC/pyproject.toml" || fatal "the branch archive is not $TARGET: $(grep -m1 '^version = ' "$SRC/pyproject.toml")"
     set_version "$SRC/pyproject.toml" "$OLD"
-    install_fcc "free-claude-code@$SRC" "$PYTHON" install-old
+    install_fcc "$SRC" "$PYTHON" install-old
     version_is before "$OLD"
 }
 install_published() {
     archive="https://github.com/$PUBLISHED_REPO/archive/$PUBLISHED_REF.zip"
+    unpack "$archive" published
     if [ -z "$PUBLISHED_AS" ]; then
         log "installing $PUBLISHED_REF, $PUBLISHED"
-        install_fcc "free-claude-code@$archive" "$PUBLISHED_PYTHON" install-published
     else
         # The branch has no newer version: what is installed gets a lower one.
         log "installing $PUBLISHED_REF as $PUBLISHED_AS"
-        unpack "$archive" published
         set_version "$SRC/pyproject.toml" "$PUBLISHED_AS"
-        install_fcc "free-claude-code@$SRC" "$PUBLISHED_PYTHON" install-published
     fi
+    install_fcc "$SRC" "$PUBLISHED_PYTHON" install-published
     version_is published "$PUBLISHED"
 }
 make_script_app() { # what the installer writes for a source installation

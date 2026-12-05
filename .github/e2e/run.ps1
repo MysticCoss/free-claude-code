@@ -274,11 +274,26 @@ function Install-Uv {
 }
 
 function Expand-Source {
-    # A GitHub archive, extracted: returns the source folder in it.
+    # A GitHub archive, extracted: returns the source folder in it. ZipFile, as FCC's
+    # installer and guardian extract it: Expand-Archive is slow over ~1,300 files.
     param([string]$Url, [string]$Name)
     Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile "$Area\$Name.zip"
-    Expand-Archive -LiteralPath "$Area\$Name.zip" -DestinationPath "$Area\$Name" -Force
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory("$Area\$Name.zip", "$Area\$Name")
     return (Get-ChildItem -LiteralPath "$Area\$Name" -Directory | Select-Object -First 1).FullName
+}
+
+function Install-Pinned {
+    # As FCC's installer does: every dependency at the version in the source's uv.lock.
+    # Unpinned, uv takes the newest of each, and a dependency released since the
+    # source was tested can break it before the update under test even starts.
+    param([string]$Source, [string]$PythonSpec, [string]$Name)
+    $lock = "$Area\$Name-lock.txt"
+    $constraints = "$Area\$Name-constraints.txt"
+    Invoke-Required -Name "$Name-export" -CommandLine "uv export --project $Source --frozen --no-default-groups --all-extras --no-emit-project --no-hashes --format requirements.txt --color never --quiet --output-file $lock"
+    $pins = @([IO.File]::ReadAllLines($lock) | ForEach-Object { $_ -replace '^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;\s]+)\+[^;\s]+', '$1' })
+    [IO.File]::WriteAllLines($constraints, [string[]]$pins, (New-Object Text.UTF8Encoding $false))
+    Invoke-Required -Name $Name -CommandLine "uv tool install --python $PythonSpec --constraints $constraints --no-sources free-claude-code@$($Source.Replace('\', '/'))"
 }
 
 function Set-ProjectVersion {
@@ -297,22 +312,21 @@ function Install-OldBuild {
     # The branch under test, only with a lower version number.
     $source = Expand-Source -Url "https://github.com/$Repo/archive/refs/heads/$Branch.zip" -Name 'old'
     Set-ProjectVersion -Source $source -Version $OldVersion -Expected $Target
-    Invoke-Required -Name 'install-old' -CommandLine "uv tool install --python $Python free-claude-code@$($source.Replace('\', '/'))"
+    Install-Pinned -Source $source -PythonSpec $Python -Name 'install-old'
     Confirm-Version -Label 'before' -Expected $OldVersion
 }
 
 function Install-Published {
     $archive = "https://github.com/$PublishedRepo/archive/$PublishedRef.zip"
+    $source = Expand-Source -Url $archive -Name 'published'
     if (-not $PublishedAs) {
         Write-Step "installing $PublishedRef, $PublishedVersion"
-        Invoke-Required -Name 'install-published' -CommandLine "uv tool install --python $PublishedPython free-claude-code@$archive"
     } else {
         # The branch has no newer version: what is installed gets a lower one.
         Write-Step "installing $PublishedRef as $PublishedAs"
-        $source = Expand-Source -Url $archive -Name 'published'
         Set-ProjectVersion -Source $source -Version $PublishedAs
-        Invoke-Required -Name 'install-published' -CommandLine "uv tool install --python $PublishedPython free-claude-code@$($source.Replace('\', '/'))"
     }
+    Install-Pinned -Source $source -PythonSpec $PublishedPython -Name 'install-published'
     Confirm-Version -Label 'published' -Expected $PublishedVersion
 }
 
@@ -460,7 +474,8 @@ foreach ($pair in @(@((Join-Path $Fcc 'update'), 'fcc-update-state'), @($WorkDir
 }
 [IO.File]::WriteAllText("$Out\result.json", ($Result | ConvertTo-Json -Depth 6), (New-Object Text.UTF8Encoding $false))
 if ($Result.ok) { Show-File -Path "$WorkDir\guardian.log" } else {
-    foreach ($file in "$Out\install-uv.txt", "$Out\install-old.txt", "$Out\install-published.txt", "$Out\fcc-update.txt",
+    foreach ($file in "$Out\install-uv.txt", "$Out\install-old-export.txt", "$Out\install-old.txt",
+        "$Out\install-published-export.txt", "$Out\install-published.txt", "$Out\fcc-update.txt",
         "$WorkDir\guardian.log", "$WorkDir\install.err", "$WorkDir\pytest.err", "$WorkDir\export.err", "$WorkDir\check.out", "$WorkDir\check.err") { Show-File -Path $file }
     Get-ChildItem -LiteralPath (Join-Path $Fcc 'logs') -File -ErrorAction SilentlyContinue | ForEach-Object { Show-File -Path $_.FullName -Last 40 }
     if (Test-Path -LiteralPath "$WorkDir\pytest.out") {

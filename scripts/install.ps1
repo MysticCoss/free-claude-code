@@ -28,9 +28,18 @@ if ($PSVersionTable.PSEdition -ne "Core" -and $env:PSModulePath) {
     }) -join ";"
 }
 
-# Filled from the selected release before installation; placeholders are for dry-run.
-$PythonRequest = "<release-python>"
-$MinUvVersion = "<release-uv-minimum>"
+# This fork installs one GitHub branch, the source that fcc-update and the Admin UI's
+# update install from as well: FCC_UPDATE_REPO and FCC_UPDATE_BRANCH, by default
+# MysticCoss/free-claude-code@main. It has no releases on PyPI or GitHub.
+$FccDefaultRepo = "MysticCoss/free-claude-code"
+$FccDefaultBranch = "main"
+$FccRepo = "$([Environment]::GetEnvironmentVariable('FCC_UPDATE_REPO'))".Trim()
+if (-not $FccRepo) { $FccRepo = $FccDefaultRepo }
+$FccBranch = "$([Environment]::GetEnvironmentVariable('FCC_UPDATE_BRANCH'))".Trim()
+if (-not $FccBranch) { $FccBranch = $FccDefaultBranch }
+# Filled from the branch's pyproject.toml before installation; placeholders are for dry-run.
+$PythonRequest = "<branch-python>"
+$MinUvVersion = "<branch-uv-minimum>"
 $ClaudeInstallUrl = "https://claude.ai/install.ps1"
 $CodexInstallUrl = "https://chatgpt.com/codex/install.ps1"
 $PiInstallUrl = "https://pi.dev/install.ps1"
@@ -40,7 +49,7 @@ $HermesInstallUrl = "https://hermes-agent.nousresearch.com/install.ps1"
 $DshMinimumVersion = "0.2.0-rc.2"
 $DshPackage = "@deepseek-ai/dsh@latest"
 $GrokInstallUrl = "https://x.ai/cli/install.ps1"
-$MuseInstallUrl = "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/main/scripts/install-muse.ps1"
+$MuseInstallUrl = "https://raw.githubusercontent.com/$FccRepo/$FccBranch/scripts/install-muse.ps1"
 $AgyInstallUrl = "https://antigravity.google/cli/install.ps1"
 $AgyMinimumVersion = "1.5.9"
 $RtkVersion = "0.44.2"
@@ -63,8 +72,12 @@ $script:InstallAgy = $true
 $script:PiAvailable = $false
 $script:MuseAvailable = $false
 $script:EnableRtkHeadroom = $RtkHeadroom.IsPresent
-$FccInstallVersion = [Environment]::GetEnvironmentVariable("FCC_INSTALL_VERSION")
-$FccReleasePattern = '\A(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\z'
+# What fcc-update accepts (free_claude_code.core.updates): owner/repo, and a branch of
+# letters, digits, '.', '_', '-' and '/' without '..'.
+$FccRepoPattern = '\A(?![-.])[A-Za-z0-9._-]+(?<![-.])/(?![-.])[A-Za-z0-9._-]+(?<![-.])\z'
+$FccBranchSegmentPattern = '\A[A-Za-z0-9._-]+\z'
+# The branch's [project] version, read with its toolchain; used by -Update.
+$FccBranchVersion = ""
 $script:InstallLog = ""
 $script:InstallLogWarning = $false
 $script:InstallSteps = [ordered] @{}
@@ -103,11 +116,15 @@ Usage: install.ps1 [options]
 
 Installs or updates Free Claude Code and lets you choose which coding agents to install or verify.
 
+FCC comes from the GitHub branch set by FCC_UPDATE_REPO and FCC_UPDATE_BRANCH (default
+$FccDefaultRepo@$FccDefaultBranch), the source of fcc-update, with every dependency at the
+version pinned in that branch's uv.lock.
+
 Options:
   -VoiceLocal            Install local Whisper voice transcription support.
   -TorchBackend VALUE    Use a uv PyTorch backend, such as cu130. Requires local voice.
   -RtkHeadroom           Install and configure RTK + Headroom token optimization.
-  -Update                Skip when FCC is already this release or newer.
+  -Update                Skip when FCC is already the branch's version or newer.
   -DryRun                Print commands without running them.
   -Help                  Show this help text.
 "@
@@ -178,18 +195,30 @@ function Start-InstallStep {
 function Get-InstallerRetryCommand {
     $options = @()
     $prefix = ""
-    $installerRef = "main"
-    if ($FccInstallVersion) {
-        $prefix = "`$env:FCC_INSTALL_VERSION = '$FccInstallVersion'; "
-        $installerRef = "v$FccInstallVersion"
-    }
+    # Validated before anything can fail, so both are safe inside single quotes.
+    if ($FccRepo -cne $FccDefaultRepo) { $prefix += "`$env:FCC_UPDATE_REPO = '$FccRepo'; " }
+    if ($FccBranch -cne $FccDefaultBranch) { $prefix += "`$env:FCC_UPDATE_BRANCH = '$FccBranch'; " }
     if ($VoiceLocal) { $options += "-VoiceLocal" }
     if ($TorchBackend) { $options += @("-TorchBackend", $TorchBackend) }
     if ($script:EnableRtkHeadroom) { $options += "-RtkHeadroom" }
     if ($script:InstallerPath -and (Test-Path -LiteralPath $script:InstallerPath -PathType Leaf)) {
         return $prefix + "& " + (Format-Command $script:InstallerPath $options)
     }
-    return $prefix + "& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/Alishahryar1/free-claude-code/$installerRef/scripts/install.ps1'))) " + (($options | ForEach-Object { Format-Argument $_ }) -join " ")
+    return $prefix + "& ([scriptblock]::Create((irm 'https://raw.githubusercontent.com/$FccRepo/$FccBranch/scripts/install.ps1'))) " + (($options | ForEach-Object { Format-Argument $_ }) -join " ")
+}
+
+function Assert-FccSource {
+    # Before any download: the branch to install, as fcc-update would accept it.
+    if ([Environment]::GetEnvironmentVariable("FCC_INSTALL_VERSION")) {
+        throw "FCC_INSTALL_VERSION is not supported: this fork has no releases. The installer installs the branch set by FCC_UPDATE_REPO and FCC_UPDATE_BRANCH (default $FccDefaultRepo@$FccDefaultBranch)."
+    }
+    if ($FccRepo -cnotmatch $FccRepoPattern) {
+        throw "FCC_UPDATE_REPO must be a GitHub 'owner/repo' slug (letters, digits, '.', '_', '-'), got '$FccRepo'."
+    }
+    $badSegments = @($FccBranch.Split([char] '/') | Where-Object { $_ -cnotmatch $FccBranchSegmentPattern })
+    if ($FccBranch.Contains("..") -or $badSegments.Count -gt 0) {
+        throw "FCC_UPDATE_BRANCH must be a git branch name made of letters, digits, '.', '_', '-' or '/', got '$FccBranch'."
+    }
 }
 
 function Show-InstallReport {
@@ -1795,28 +1824,22 @@ function Ensure-Uv {
 }
 
 function Get-PackageSpec {
-    $spec = if ($VoiceLocal) { "free-claude-code[voice_local]" } else { "free-claude-code" }
-    if ($FccInstallVersion) { $spec += "==$FccInstallVersion" }
-    elseif ($DryRun) { $spec += "==<selected-release>" }
-    return $spec
+    if ($VoiceLocal) { return "free-claude-code[voice_local]" }
+    return "free-claude-code"
+}
+
+function Get-FccArchiveUrl {
+    return "https://github.com/$FccRepo/archive/refs/heads/$FccBranch.zip"
 }
 
 function Install-FreeClaudeCode {
+    # Installs the branch's source archive the way fcc-update and the Admin UI's update
+    # do (update_guardian.ps1): every dependency pinned to the version in the branch's
+    # uv.lock, which CI tested. Left to resolve, uv would take the newest of each, and
+    # a new dependency release can break FCC before its lock moves to it.
     Assert-NoFccProcessesRunning
-    $packageSpec = Get-PackageSpec
-    $arguments = @(
-        "tool",
-        "install",
-        "--refresh-package",
-        "free-claude-code",
-        "--python",
-        $PythonRequest
-    )
-    if (-not [string]::IsNullOrWhiteSpace($TorchBackend)) {
-        $arguments += @("--torch-backend", $TorchBackend)
-    }
-    $arguments += $packageSpec
-
+    $package = Get-PackageSpec
+    $archiveUrl = Get-FccArchiveUrl
     $uvPath = "uv"
     if (-not $DryRun) {
         $uvCommand = Get-ApplicationCommand "uv"
@@ -1825,7 +1848,75 @@ function Install-FreeClaudeCode {
         }
         $uvPath = $uvCommand.Source
     }
-    Invoke-NativeCommand -FilePath $uvPath -Arguments $arguments
+    # Dependencies come from PyPI, and PyTorch from the index of -TorchBackend, not
+    # from the branch's [tool.uv.sources]: fcc-update installs them from there too.
+    $sourceOptions = @("--no-sources")
+    if (-not [string]::IsNullOrWhiteSpace($TorchBackend)) {
+        $sourceOptions += @("--torch-backend", $TorchBackend)
+    }
+
+    $temporaryRoot = Join-Path ([IO.Path]::GetTempPath()) ("fcc-source-" + [guid]::NewGuid().ToString("N"))
+    $archivePath = Join-Path $temporaryRoot "source.zip"
+    $source = "<source>"
+    $lock = "<lock>"
+    $constraints = "<constraints>"
+    try {
+        if ($DryRun) {
+            Write-Host "+ irm $archiveUrl -OutFile <temporary-archive>"
+            Write-Host "+ extract the archive to $source"
+        }
+        else {
+            New-Item -ItemType Directory -Path $temporaryRoot | Out-Null
+            Write-Host "+ irm $archiveUrl -OutFile $(Format-Argument $archivePath)"
+            Invoke-RestMethod -Uri $archiveUrl -OutFile $archivePath -ErrorAction Stop
+            if ((-not (Test-Path -LiteralPath $archivePath -PathType Leaf)) -or ((Get-Item -LiteralPath $archivePath).Length -eq 0)) {
+                throw "The source archive of $FccRepo@$FccBranch was empty."
+            }
+            $extractPath = Join-Path $temporaryRoot "source"
+            # Not Expand-Archive: Windows PowerShell's takes minutes over the ~1,300 files
+            # of the archive, which ZipFile extracts in seconds (as update_guardian.ps1 does).
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            [IO.Compression.ZipFile]::ExtractToDirectory($archivePath, $extractPath)
+            $sourceDirectories = @(Get-ChildItem -LiteralPath $extractPath -Directory)
+            if ($sourceDirectories.Count -ne 1) {
+                throw "The source archive of $FccRepo@$FccBranch did not contain exactly one source directory."
+            }
+            # uv reads a package path with forward slashes on Windows too.
+            $source = $sourceDirectories[0].FullName.Replace('\', '/')
+            $lock = Join-Path $temporaryRoot "lock.txt"
+            $constraints = Join-Path $temporaryRoot "constraints.txt"
+        }
+
+        # A lock that is missing, unreadable, or needs a newer uv stops the installation here.
+        Invoke-NativeCommand -FilePath $uvPath -Arguments @(
+            "export", "--project", $source, "--frozen", "--no-default-groups", "--all-extras",
+            "--no-emit-project", "--no-hashes", "--format", "requirements.txt", "--color", "never",
+            "--quiet", "--output-file", $lock
+        )
+        # PyTorch comes from -TorchBackend, not from the lock: each pin keeps its version
+        # without its local label (torch==2.14.1+cu130 becomes torch==2.14.1).
+        if ($DryRun) {
+            Write-Host "+ pin every dependency in $lock, without local version labels, in $constraints"
+        }
+        else {
+            $pins = @([IO.File]::ReadAllLines($lock, [Text.Encoding]::UTF8) |
+                ForEach-Object { $_ -replace '^([A-Za-z0-9][A-Za-z0-9._-]*==[^+;\s]+)\+[^;\s]+', '$1' })
+            if (-not ($pins | Where-Object { $_ -cmatch '^[A-Za-z0-9][A-Za-z0-9._-]*==' })) {
+                throw "The uv.lock of $FccRepo@$FccBranch pinned no dependencies."
+            }
+            [IO.File]::WriteAllLines($constraints, [string[]] $pins, [Text.UTF8Encoding]::new($false))
+        }
+
+        Invoke-NativeCommand -FilePath $uvPath -Arguments (@(
+            "tool", "install", "--force", "--refresh-package", "free-claude-code",
+            "--python", $PythonRequest, "--constraints", $constraints
+        ) + $sourceOptions + @("$package@$source"))
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryRoot) {
+            Remove-Item -LiteralPath $temporaryRoot -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Export-FccDesktopIcon {
@@ -2048,80 +2139,77 @@ function Get-InstalledFccVersion {
     }
 }
 
-function Compare-FccVersions {
-    # Returns older, current, or newer for an installed version against a release.
-    param([string] $Installed, [string] $Release)
+function Get-FccVersionParts {
+    # The release segments and the fork revision (+f<major>.<minor>) of a version, read
+    # as fcc-update reads them (free_claude_code.core.updates); $null when unparseable.
+    param([string] $Version)
 
-    $pattern = '\A(\d+)\.(\d+)\.(\d+)(.*)\z'
-    if ($Release -cnotmatch $pattern -or $Matches[4]) { return $null }
-    $releaseParts = @([Numerics.BigInteger]::Parse($Matches[1]), [Numerics.BigInteger]::Parse($Matches[2]), [Numerics.BigInteger]::Parse($Matches[3]))
-    if ($Installed -cnotmatch $pattern) { return $null }
-    $installedParts = @([Numerics.BigInteger]::Parse($Matches[1]), [Numerics.BigInteger]::Parse($Matches[2]), [Numerics.BigInteger]::Parse($Matches[3]))
-    $suffix = $Matches[4]
-    for ($i = 0; $i -lt 3; $i++) {
-        if ($installedParts[$i] -gt $releaseParts[$i]) { return "newer" }
-        if ($installedParts[$i] -lt $releaseParts[$i]) { return "older" }
+    $release, $local = "$Version".Trim() -split '\+', 2
+    if ($release -cnotmatch '\A(\d+(?:\.\d+)*)') { return $null }
+    $releaseParts = @($Matches[1].Split([char] '.') | ForEach-Object { [Numerics.BigInteger]::Parse($_) })
+    $forkParts = @()
+    if ($null -ne $local -and $local -cmatch '\Af(\d+(?:\.\d+)*)\z') {
+        $forkParts = @($Matches[1].Split([char] '.') | ForEach-Object { [Numerics.BigInteger]::Parse($_) })
     }
-    # Local and post builds follow the release; dev and pre-releases precede it.
-    if (-not $suffix) { return "current" }
-    if ($suffix -cmatch '\A(\+|\.post)') { return "newer" }
-    return "older"
+    return @{ Release = $releaseParts; Fork = $forkParts }
+}
+
+function Compare-NumberParts {
+    # -1, 0 or 1; missing trailing parts count as zero.
+    param([object[]] $Left, [object[]] $Right)
+
+    $width = [Math]::Max($Left.Count, $Right.Count)
+    for ($i = 0; $i -lt $width; $i++) {
+        $leftPart = if ($i -lt $Left.Count) { $Left[$i] } else { [Numerics.BigInteger]::Zero }
+        $rightPart = if ($i -lt $Right.Count) { $Right[$i] } else { [Numerics.BigInteger]::Zero }
+        if ($leftPart -gt $rightPart) { return 1 }
+        if ($leftPart -lt $rightPart) { return -1 }
+    }
+    return 0
+}
+
+function Compare-FccVersions {
+    # Returns older, current, or newer for an installed version against the branch's,
+    # by fcc-update's rule: the release segments decide first, then the fork revision,
+    # and a version without one comes before every fork revision.
+    param([string] $Installed, [string] $Available)
+
+    $installedParts = Get-FccVersionParts $Installed
+    $availableParts = Get-FccVersionParts $Available
+    if ($null -eq $installedParts -or $null -eq $availableParts) { return $null }
+    $order = Compare-NumberParts $installedParts.Release $availableParts.Release
+    if ($order -eq 0) {
+        $installedFork = $installedParts.Fork
+        $availableFork = $availableParts.Fork
+        if ($installedFork.Count -gt 0 -and $availableFork.Count -gt 0) {
+            $order = Compare-NumberParts $installedFork $availableFork
+        }
+        elseif ($installedFork.Count -gt 0) { $order = 1 }
+        elseif ($availableFork.Count -gt 0) { $order = -1 }
+    }
+    if ($order -gt 0) { return "newer" }
+    if ($order -lt 0) { return "older" }
+    return "current"
 }
 
 function Test-FccUpdateNeeded {
+    param([string] $Available = $FccBranchVersion)
+
     $installed = Get-InstalledFccVersion
     if (-not $installed) { return $true }
-    $comparison = Compare-FccVersions -Installed $installed -Release $FccInstallVersion
+    $comparison = Compare-FccVersions -Installed $installed -Available $Available
     if ($comparison -eq "current") {
         Write-Host "FCC $installed is already up to date."
         return $false
     }
     if ($comparison -eq "newer") {
-        Write-Host "FCC $installed is newer than the published version $FccInstallVersion. No update needed."
+        Write-Host "FCC $installed is newer than $Available on $FccRepo@$FccBranch. No update needed."
         return $false
     }
     if ($comparison -eq "older") {
-        Write-Host "FCC update available: $installed -> $FccInstallVersion."
+        Write-Host "FCC update available: $installed -> $Available."
     }
     return $true
-}
-
-function Invoke-SelectedReleaseInstaller {
-    param([hashtable] $InstallerArguments)
-
-    try {
-        if (-not $FccInstallVersion) {
-            $releaseBase = "https://github.com/Alishahryar1/free-claude-code/releases"
-            $response = Invoke-WebRequest -Uri "$releaseBase/latest" -UseBasicParsing -TimeoutSec 10 -MaximumRedirection 5
-            $selectedUrl = if ($response.BaseResponse.PSObject.Properties['ResponseUri']) {
-                $response.BaseResponse.ResponseUri.AbsoluteUri
-            } else { $response.BaseResponse.RequestMessage.RequestUri.AbsoluteUri }
-            $prefix = "$releaseBase/tag/v"
-            if (-not $selectedUrl.StartsWith($prefix, [StringComparison]::Ordinal)) { throw "GitHub returned an unexpected FCC release URL." }
-            $FccInstallVersion = $selectedUrl.Substring($prefix.Length)
-            if ($FccInstallVersion -cnotmatch $FccReleasePattern) { throw "GitHub did not return a canonical FCC release version." }
-        }
-        $text = Invoke-RestMethod -Uri "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/v$FccInstallVersion/scripts/install.ps1" -TimeoutSec 10 -MaximumRedirection 5
-        if ($text -isnot [string] -or [string]::IsNullOrWhiteSpace($text)) { throw "The installer for FCC $FccInstallVersion was empty or invalid." }
-        $installer = [scriptblock]::Create($text)
-    } catch {
-        Write-Host "Retry: $(Get-InstallerRetryCommand)"
-        throw
-    }
-    $previousContext = @{}
-    foreach ($name in @('FCC_INSTALL_VERSION', '_FCC_INSTALLER_RELEASE')) {
-        $previousContext[$name] = Get-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
-    }
-    try {
-        $env:FCC_INSTALL_VERSION = $FccInstallVersion
-        $env:_FCC_INSTALLER_RELEASE = $FccInstallVersion
-        & $installer @InstallerArguments
-    } finally {
-        foreach ($name in $previousContext.Keys) {
-            if ($null -ne $previousContext[$name]) { Set-Item -LiteralPath "Env:$name" -Value $previousContext[$name].Value }
-            else { Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue }
-        }
-    }
 }
 
 function Read-ToolchainRequirements {
@@ -2130,6 +2218,7 @@ function Read-ToolchainRequirements {
     $section = ""
     $sections = @{}
     $values = @{}
+    $projectVersion = ""
     $number = '(0|[1-9][0-9]*)'
     $version = "$number\.$number\.$number"
     foreach ($rawLine in ($Text -split "`n")) {
@@ -2142,6 +2231,11 @@ function Read-ToolchainRequirements {
                 if ($sections.ContainsKey($section)) { throw "Duplicate toolchain table." }
                 $sections[$section] = $true
             }
+            continue
+        }
+        # Only -Update reads the version, so one it cannot read is left out.
+        if ($section -eq "project" -and $line -cmatch '^version\s*=\s*(?<quote>["''])(?<version>[0-9A-Za-z.+!_-]+)\k<quote>\s*(#.*)?$') {
+            $projectVersion = $Matches.version
             continue
         }
         if (($section -eq "project" -and $line -cmatch '^requires-python\s*=') -or
@@ -2158,13 +2252,13 @@ function Read-ToolchainRequirements {
     if (-not $values.ContainsKey("project") -or -not $values.ContainsKey("uv")) {
         throw "Missing Python or uv requirement in pyproject.toml."
     }
-    return @{ Python = $values.project; Uv = $values.uv }
+    return @{ Python = $values.project; Uv = $values.uv; Version = $projectVersion }
 }
 
-function Get-ReleaseToolchain {
-    $metadataUrl = "https://raw.githubusercontent.com/Alishahryar1/free-claude-code/v$FccInstallVersion/pyproject.toml"
+function Get-BranchToolchain {
+    $metadataUrl = "https://raw.githubusercontent.com/$FccRepo/$FccBranch/pyproject.toml"
     $text = Invoke-RestMethod -Uri $metadataUrl -TimeoutSec 10 -MaximumRedirection 5 -ErrorAction Stop
-    if ($text -isnot [string]) { throw "Invalid pyproject.toml response for FCC $FccInstallVersion." }
+    if ($text -isnot [string]) { throw "Invalid pyproject.toml response for $FccRepo@$FccBranch." }
     return Read-ToolchainRequirements -Text $text
 }
 
@@ -2178,35 +2272,23 @@ if ($RemainingArgs.Count -gt 0) {
     throw "Unknown option: $($RemainingArgs -join ' ')"
 }
 
-if ($FccInstallVersion -and $FccInstallVersion -cnotmatch $FccReleasePattern) {
-    throw "FCC_INSTALL_VERSION must be a canonical major.minor.patch release."
-}
+Assert-FccSource
 
 if ((-not [string]::IsNullOrWhiteSpace($TorchBackend)) -and (-not $VoiceLocal)) {
     throw "-TorchBackend requires -VoiceLocal."
 }
 
 if (-not $DryRun) {
-    # A public pin requests a release; only the consumed marker skips dispatch.
-    $installerRelease = [Environment]::GetEnvironmentVariable("_FCC_INSTALLER_RELEASE")
-    if ($installerRelease -and $installerRelease -cne $FccInstallVersion) { throw "Invalid FCC release handoff." }
-    Remove-Item Env:_FCC_INSTALLER_RELEASE -ErrorAction SilentlyContinue
-    if (-not $installerRelease) {
-        $installerParameters = @{} + $PSBoundParameters
-        Invoke-SelectedReleaseInstaller -InstallerArguments $installerParameters
-        return
+    try {
+        $requirements = Get-BranchToolchain
+    } catch {
+        Write-Host "Could not load toolchain requirements for FCC from $FccRepo@$FccBranch."
+        Write-Host "Retry: $(Get-InstallerRetryCommand)"
+        throw
     }
+    $FccBranchVersion = $requirements.Version
     if ($Update -and -not (Test-FccUpdateNeeded)) {
         return
-    }
-    try {
-        $requirements = Get-ReleaseToolchain
-    } catch {
-        if ($FccInstallVersion) {
-            Write-Host "Could not load toolchain requirements for FCC $FccInstallVersion."
-            Write-Host "Retry: $(Get-InstallerRetryCommand)"
-        }
-        throw
     }
     # Windows on ARM emulates x64 for broader Python wheel support.
     $PythonRequest = "cpython-$($requirements.Python)-windows-x86_64-none"
