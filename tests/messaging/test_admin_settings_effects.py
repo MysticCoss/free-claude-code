@@ -186,7 +186,7 @@ async def test_nim_whisper_model_selects_matching_riva_function_id(
         voice_note_enabled=True,
         whisper_device="nvidia_nim",
         whisper_model=model,
-        nvidia_nim_api_keys="test-nim-key",
+        NVIDIA_NIM_API_KEY="test-nim-key",
     )
     expected_function_id, expected_language = _NIM_ASR_MODEL_MAP[model]
 

@@ -41,7 +41,7 @@ def _admission_from_settings(settings: Settings) -> ProviderAdmissionController:
 def test_settings_http_timeouts_reach_provider_config() -> None:
     """Distinct Settings timeouts arrive intact on the built ProviderConfig."""
     settings = Settings(
-        nvidia_nim_api_keys="test-key",
+        NVIDIA_NIM_API_KEY="test-key",
         http_connect_timeout=5.0,
         http_read_timeout=600.0,
         http_write_timeout=15.0,
@@ -57,7 +57,7 @@ def test_settings_http_timeouts_reach_provider_config() -> None:
 def test_settings_http_timeouts_reach_provider_client() -> None:
     """Settings timeouts flow through ProviderConfig into the HTTP client."""
     settings = Settings(
-        nvidia_nim_api_keys="test-key",
+        NVIDIA_NIM_API_KEY="test-key",
         http_connect_timeout=5.0,
         http_read_timeout=600.0,
         http_write_timeout=15.0,
@@ -80,7 +80,7 @@ def test_settings_http_timeouts_reach_provider_client() -> None:
 async def test_settings_max_concurrency_limits_in_flight_provider_calls() -> None:
     """Settings(provider_max_concurrency=2) caps concurrent provider calls at 2."""
     settings = Settings(
-        nvidia_nim_api_keys="test-key",
+        NVIDIA_NIM_API_KEY="test-key",
         provider_rate_limit=1_000_000,
         provider_rate_window=1,
         provider_max_concurrency=2,
@@ -134,7 +134,7 @@ async def test_settings_max_concurrency_limits_in_flight_provider_calls() -> Non
 async def test_settings_rate_limit_holds_excess_calls_in_window() -> None:
     """Settings(provider_rate_limit=1) parks the second call for the window."""
     settings = Settings(
-        nvidia_nim_api_keys="test-key",
+        NVIDIA_NIM_API_KEY="test-key",
         provider_rate_limit=1,
         provider_rate_window=60,
         provider_max_concurrency=1_000,

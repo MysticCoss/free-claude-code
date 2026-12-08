@@ -31,9 +31,9 @@ def _settings(**values: object) -> Settings:
             "model_compact": "groq/compact-model[1m]",
             "reasoning_policy": ReasoningPreference.OFF,
             "reasoning_sonnet": ReasoningPreference.HIGH,
-            "deepseek_api_keys": "deepseek-key",
-            "groq_api_keys": "groq-key",
-            "open_router_api_keys": "open-router-key",
+            "DEEPSEEK_API_KEY": "deepseek-key",
+            "GROQ_API_KEY": "groq-key",
+            "OPENROUTER_API_KEY": "open-router-key",
         }
         | values
     )
@@ -133,7 +133,7 @@ def test_compaction_without_a_compaction_model_keeps_normal_routing() -> None:
 @pytest.mark.parametrize("ref", [RETIRED, f"{RETIRED}[1m]"])
 @pytest.mark.parametrize("gateway", [False, True])
 def test_retired_selections_migrate_with_the_1m_marker(ref: str, gateway: bool) -> None:
-    router = ModelRouter(_settings(nvidia_nim_api_keys="nvidia-key"))
+    router = ModelRouter(_settings(NVIDIA_NIM_API_KEY="nvidia-key"))
 
     resolved = router.resolve(gateway_model_id(ref) if gateway else ref)
 

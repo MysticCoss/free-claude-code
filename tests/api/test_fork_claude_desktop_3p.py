@@ -21,7 +21,6 @@ from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.application.routing import ModelRouter
 from free_claude_code.cli.commands import desktop_listener_port
 from free_claude_code.config.admin.manifest import FIELD_BY_KEY
-from free_claude_code.config.api_keys import normalize_api_keys
 from free_claude_code.config.provider_catalog import SUPPORTED_PROVIDER_IDS
 from free_claude_code.config.reasoning import ReasoningPreference
 from free_claude_code.config.settings import Settings
@@ -36,6 +35,15 @@ from tests.wire_payload import object_array, response_object
 _PROVIDER_IDS = frozenset(SUPPORTED_PROVIDER_IDS)
 _DESKTOP_BASE_URL = "http://testserver:8083"
 _MAIN_BASE_URL = "http://testserver"
+
+# model_construct skips the validator that builds providers from env keys.
+_PROVIDERS = Settings.model_validate(
+    {
+        "DEEPSEEK_API_KEY": "deepseek-key",
+        "GROQ_API_KEY": "groq-key",
+        "OPENROUTER_API_KEY": "open-router-key",
+    }
+).providers
 
 
 def _settings(
@@ -65,9 +73,7 @@ def _settings(
         port=port,
         proxy_auth_enabled=False,
         proxy_auth_token="freecc",
-        deepseek_api_keys=normalize_api_keys("deepseek-key"),
-        groq_api_keys=normalize_api_keys("groq-key"),
-        open_router_api_keys=normalize_api_keys("open-router-key"),
+        providers=_PROVIDERS,
     )
 
 
