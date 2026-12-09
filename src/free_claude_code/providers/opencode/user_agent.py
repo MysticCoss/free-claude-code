@@ -1,10 +1,11 @@
 """Versioned OpenCode User-Agent for first-party upstream requests.
 
-The OpenCode Zen free-tier gateway rejects any client that does not identify
-as ``opencode/<major.minor[.patch...]>`` (HTTP 403 FreeTierError). The
-version is refreshed from the GitHub releases API (primary) or the npm
-registry (fallback) on a TTL so the proxy tracks new CLI releases without a
-code change; on any failure the last known version is kept.
+The OpenCode gateways expect the official client's product token
+``opencode/<channel>/<version>/<name>`` (e.g.
+``opencode/latest/2.4.6/desktop`` — the identity the shipped CLI builds
+send). The version is refreshed from the GitHub releases API (primary) or
+the npm registry (fallback) on a TTL so the proxy tracks new CLI releases
+without a code change; on any failure the last known version is kept.
 
 ``opencode_user_agent()`` is a pure sync read of the module cache and is safe
 on the hot path. ``ensure_opencode_version()`` is awaited once per dispatch
@@ -17,7 +18,9 @@ import time
 import httpx
 from loguru import logger
 
-FALLBACK_VERSION = "1.18.32"
+FALLBACK_VERSION = "2.4.6"
+OPENCODE_CHANNEL = "latest"
+OPENCODE_CLIENT_NAME = "desktop"
 _TTL_S = 6 * 60 * 60
 _FETCH_TIMEOUT_S = 5.0
 _GITHUB_URL = "https://api.github.com/repos/anomalyco/opencode/releases/latest"
@@ -35,8 +38,8 @@ _refreshed_at = float("-inf")
 
 
 def opencode_user_agent() -> str:
-    """Return the current ``opencode/<version>`` User-Agent string."""
-    return f"opencode/{_version}"
+    """Return the current ``opencode/<channel>/<version>/<name>`` string."""
+    return f"opencode/{OPENCODE_CHANNEL}/{_version}/{OPENCODE_CLIENT_NAME}"
 
 
 async def ensure_opencode_version(*, proxy: str | None = None) -> str:

@@ -114,17 +114,25 @@ class OpenCodeProfile:
     provider_name: str
     catalog_key: str
     chat_profile: OpenAIChatProfile
+    exclude_free_tier: bool = False
 
 
 def _profile(
     provider_id: str,
     provider_name: str,
     catalog_key: str,
+    *,
+    exclude_free_tier: bool = False,
 ) -> OpenCodeProfile:
     return OpenCodeProfile(
         provider_id=provider_id,
         provider_name=provider_name,
         catalog_key=catalog_key,
+        # Zen's zero-cost models are free-tier: OpenCode serves them only
+        # inside its own apps and refuses every other client with 429
+        # FreeUsageLimitError, so FCC must not offer them as routes. Go's
+        # zero-cost models are included in the subscription and stay.
+        exclude_free_tier=exclude_free_tier,
         chat_profile=OpenAIChatProfile(
             OpenAIChatRequestPolicy(
                 provider_name=provider_name,
@@ -137,7 +145,9 @@ def _profile(
 
 
 _PROFILES = {
-    "opencode_zen": _profile("opencode_zen", "OPENCODE_ZEN", "opencode"),
+    "opencode_zen": _profile(
+        "opencode_zen", "OPENCODE_ZEN", "opencode", exclude_free_tier=True
+    ),
     "opencode_go": _profile("opencode_go", "OPENCODE_GO", "opencode-go"),
 }
 
@@ -177,6 +187,7 @@ class OpenCodeProvider(BaseProvider):
             provider_name=profile.provider_name,
             admission=admission,
             client=catalog_client,
+            exclude_free_tier=profile.exclude_free_tier,
         )
         self._responses = OpenAIResponsesTransport(
             client=self._client,
@@ -219,26 +230,26 @@ class OpenCodeProvider(BaseProvider):
         self,
         request_headers: Mapping[str, str],
         request: _OpenCodeRequest | None = None,
-        request_id: str | None = None,
     ) -> Mapping[str, str]:
-        """Build the x-opencode-* header trio for one upstream request.
+        """Build the ``x-opencode-*`` header set for one upstream request.
 
         A session value the client already addressed to opencode in the
         Identifier shape (or that a harness such as Pi forwarded in that
         shape) goes out verbatim — the client owns that identity. Anything
-        else is mapped to opencode shape so the free-tier gateway never sees
-        a non-conforming id. Console Go answers 400 MissingSessionID unless
+        else is mapped to opencode shape so the gateway never sees a
+        non-conforming id. Console lanes answer 400 MissingSessionID unless
         the header carries a value, so requests whose client sent no session
         fall back to a deterministic seed of the conversation's opening for
-        both Go and Zen — the free-tier gateway answers 403 FreeTierError
-        without the header. The upstream User-Agent is always the first-party
-        ``opencode/<version>`` string — the incoming client UA (claude-cli,
-        codex, …) is never forwarded.
+        both Go and Zen. The upstream User-Agent is always the first-party
+        ``opencode/<channel>/<version>/<name>`` string — the incoming client
+        UA (claude-cli, codex, …) is never forwarded. The header set mirrors
+        the official client's model-request wire identity: the conversation
+        id repeated across ``x-opencode-session``, ``x-opencode-session-id``,
+        ``x-session-affinity`` and ``X-Session-Id``, plus a deterministic
+        40-hex ``x-opencode-project``.
         """
 
         headers = {name.lower(): value for name, value in request_headers.items()}
-        if request_id is None and isinstance(request, MessagesRequest):
-            request_id = request.fcc_request_id or None
 
         for name in (
             "x-opencode-session",
@@ -255,7 +266,6 @@ class OpenCodeProvider(BaseProvider):
             if candidate and candidate.strip():
                 upstream_headers = opencode_request_headers(
                     candidate,
-                    request_id=request_id,
                     verbatim_session=True,
                 )
                 upstream_headers["User-Agent"] = opencode_user_agent()
@@ -268,7 +278,6 @@ class OpenCodeProvider(BaseProvider):
             fallback_seed = _fallback_seed(request)
         upstream_headers = opencode_request_headers(
             session_id,
-            request_id=request_id,
             fallback_seed=fallback_seed,
         )
         upstream_headers["User-Agent"] = opencode_user_agent()
@@ -288,9 +297,7 @@ class OpenCodeProvider(BaseProvider):
         route = self._require_route(snapshot, request.model)
         routed = _ensure_messages_tools(_routed_messages_request(request, route))
         routed_call = replace(call, model_info=route.model_info)
-        extra_headers = self._upstream_headers(
-            call.request_headers, request, call.request_id
-        )
+        extra_headers = self._upstream_headers(call.request_headers, request)
         selected_stream: AsyncIterator[StreamOutput] | None = None
         try:
             if route.transport is OpenCodeUpstreamTransport.RESPONSES:
@@ -342,9 +349,7 @@ class OpenCodeProvider(BaseProvider):
         routed = _ensure_openai_tools(
             request.model_copy(update={"model": route.upstream_model_id}, deep=True)
         )
-        extra_headers = self._upstream_headers(
-            call.request_headers, request, call.request_id
-        )
+        extra_headers = self._upstream_headers(call.request_headers, request)
         routed_call = replace(call, model_info=route.model_info)
         wire_call = replace(routed_call, reasoning=_wire_reasoning(call.reasoning))
         selected_stream: AsyncIterator[StreamOutput] | None = None
@@ -472,11 +477,13 @@ def _missing_minimal_tools(
 ) -> list[tuple[str, str, JsonObject]]:
     """Return free-tier tool definitions whose exact lowercase names are absent.
 
-    Zen free tier requires both lowercase ``bash`` and ``read`` on the wire
-    (capitalized Claude Code names do not count; ``bash``+``edit`` alone also
-    403s). When the client sent no tools at all, the full minimal set is
-    injected; when tools already exist only the two gate names are ensured so
-    custom tool sets stay intact.
+    The official OpenCode agent always carries these exact lowercase tools,
+    so keeping them on the wire preserves the native request shape; the old
+    Zen free-tier gate in fact 403'd requests that lacked both ``bash`` and
+    ``read`` (capitalized Claude Code names did not count, and ``bash``+
+    ``edit`` alone also failed). When the client sent no tools at all, the
+    full minimal set is injected; when tools already exist only the two gate
+    names are ensured so custom tool sets stay intact.
     """
     if empty:
         return list(_MINIMAL_TOOLS)
@@ -588,10 +595,10 @@ def _ensure_gemini_tools(request: GeminiRequest) -> GeminiRequest:
 def _wire_reasoning(reasoning: ReasoningPolicy) -> ReasoningPolicy:
     """Omit ``effort: none`` on OpenCode Responses upstreams.
 
-    Zen free-tier models such as muse-spark answer 400 for
-    ``reasoning_effort 'none'`` (supported values start at ``minimal``).
-    Dropping the field lets the upstream use its default and keeps the
-    free-tier gate green; OFF intent still filters reasoning on egress.
+    OpenCode's Responses lane answers 400 for ``reasoning_effort 'none'``
+    (supported values start at ``minimal``). Dropping the field lets the
+    upstream use its default and keeps requests green; OFF intent still
+    filters reasoning on egress.
     """
     if reasoning.control is ReasoningControl.OFF:
         return ReasoningPolicy.provider_default()

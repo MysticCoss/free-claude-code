@@ -49,6 +49,7 @@ from free_claude_code.providers.opencode.catalog import (
     OpenCodeUpstreamTransport,
     parse_open_code_catalog,
 )
+from free_claude_code.providers.opencode.provider import _PROFILES
 from free_claude_code.providers.opencode.user_agent import opencode_user_agent
 from tests.api.test_response_streams import _serve
 from tests.api.test_tool_call_buffer import _response
@@ -74,7 +75,7 @@ from tests.wire_payload import (
 def _config():
     return make_provider_config(
         api_key="test_opencode_key",
-        base_url="https://opencode.ai/zen/v1",
+        base_url="https://opencode.ai/inference/openai/v1",
     )
 
 
@@ -270,7 +271,7 @@ def _provider_with_wire_transports(
 
     generation_client = AsyncOpenAI(
         api_key="test_opencode_key",
-        base_url="https://opencode.ai/zen/v1",
+        base_url="https://opencode.ai/inference/openai/v1",
         max_retries=0,
         http_client=httpx2.AsyncClient(
             transport=httpx2.MockTransport(generation_handler)
@@ -607,6 +608,65 @@ def test_catalog_rejects_duplicate_normalized_selectors() -> None:
         )
 
 
+def _free_tier_payload(provider_key: str = "opencode") -> dict[str, object]:
+    return _catalog_payload(
+        {
+            "paid-selector": {"id": "paid-upstream"},
+            "free-selector": {
+                "id": "free-upstream",
+                "cost": {"input": 0, "output": 0, "cache_read": 0},
+            },
+            "free-responses-selector": {
+                "id": "free-responses-upstream",
+                "provider": {"npm": "@ai-sdk/openai"},
+                "cost": {"input": 0, "output": 0},
+            },
+            "zero-input-only-selector": {
+                "id": "zero-input-upstream",
+                "cost": {"input": 0, "output": 1},
+            },
+            "costless-selector": {"id": "costless-upstream"},
+        },
+        provider_key=provider_key,
+    )
+
+
+def test_catalog_excludes_free_tier_models_when_requested() -> None:
+    snapshot = parse_open_code_catalog(
+        _free_tier_payload(),
+        provider_key="opencode",
+        provider_name="OPENCODE_ZEN",
+        exclude_free_tier=True,
+    )
+
+    assert set(snapshot.routes) == {
+        "paid-selector",
+        "zero-input-only-selector",
+        "costless-selector",
+    }
+
+
+def test_catalog_keeps_free_tier_models_by_default() -> None:
+    snapshot = parse_open_code_catalog(
+        _free_tier_payload(provider_key="opencode-go"),
+        provider_key="opencode-go",
+        provider_name="OPENCODE_GO",
+    )
+
+    assert set(snapshot.routes) == {
+        "paid-selector",
+        "free-selector",
+        "free-responses-selector",
+        "zero-input-only-selector",
+        "costless-selector",
+    }
+
+
+def test_zen_profile_excludes_free_tier_but_go_keeps_it() -> None:
+    assert _PROFILES["opencode_zen"].exclude_free_tier is True
+    assert _PROFILES["opencode_go"].exclude_free_tier is False
+
+
 @pytest.mark.asyncio
 async def test_cold_catalog_load_is_coalesced_and_never_sends_api_key() -> None:
     requests: list[httpx.Request] = []
@@ -713,7 +773,7 @@ async def test_direct_inference_routes_responses_without_prior_model_listing() -
 
     assert len(catalog_requests) == 1
     assert [request.url.path for request in generation_requests] == [
-        "/zen/v1/responses"
+        "/inference/openai/v1/responses"
     ]
     payload = decode_object(generation_requests[0].content)
     assert payload["model"] == "responses-upstream"
@@ -735,7 +795,7 @@ async def test_chat_catalog_route_uses_existing_chat_transport_and_upstream_id()
         await provider.cleanup()
 
     assert [request.url.path for request in generation_requests] == [
-        "/zen/v1/chat/completions"
+        "/inference/openai/v1/chat/completions"
     ]
     payload = decode_object(generation_requests[0].content)
     assert payload["model"] == "chat-upstream"
@@ -756,7 +816,7 @@ async def test_responses_ingress_uses_catalog_responses_transport_natively() -> 
 
     assert len(catalog_requests) == 1
     assert [request.url.path for request in generation_requests] == [
-        "/zen/v1/responses"
+        "/inference/openai/v1/responses"
     ]
     payload = decode_object(generation_requests[0].content)
     assert payload["model"] == "responses-upstream"
@@ -1166,7 +1226,7 @@ async def test_responses_ingress_uses_catalog_chat_transport_directly() -> None:
 
     assert len(catalog_requests) == 1
     assert [request.url.path for request in generation_requests] == [
-        "/zen/v1/chat/completions"
+        "/inference/openai/v1/chat/completions"
     ]
     payload = decode_object(generation_requests[0].content)
     assert payload["model"] == "chat-upstream"
@@ -1343,16 +1403,16 @@ async def test_discovered_custom_tools_survive_sdk_calls_and_replay(
             "responses",
             "responses-selector",
             "chat-selector",
-            "/zen/v1/responses",
-            "/zen/v1/chat/completions",
+            "/inference/openai/v1/responses",
+            "/inference/openai/v1/chat/completions",
             "chat-fallback",
         ),
         (
             "messages",
             "chat-selector",
             "responses-selector",
-            "/zen/v1/chat/completions",
-            "/zen/v1/responses",
+            "/inference/openai/v1/chat/completions",
+            "/inference/openai/v1/responses",
             "responses-fallback",
         ),
     ),
@@ -1384,9 +1444,9 @@ async def test_candidate_fallback_resolves_each_opencode_transport(
                     ),
                 )
             return httpx2.Response(503, json={"error": "temporary overload"})
-        if request.url.path == "/zen/v1/responses":
+        if request.url.path == "/inference/openai/v1/responses":
             body = _responses_event_stream(fallback_text)
-        elif request.url.path == "/zen/v1/chat/completions":
+        elif request.url.path == "/inference/openai/v1/chat/completions":
             body = _chat_event_stream(fallback_text)
         else:
             raise AssertionError(f"unexpected generation path {request.url.path}")

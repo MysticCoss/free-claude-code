@@ -82,8 +82,18 @@ def parse_open_code_catalog(
     *,
     provider_key: str,
     provider_name: str,
+    exclude_free_tier: bool = False,
 ) -> OpenCodeCatalogSnapshot:
-    """Parse one provider section without publishing a partial snapshot."""
+    """Parse one provider section without publishing a partial snapshot.
+
+    ``exclude_free_tier`` drops the zero-cost models from the section.
+    OpenCode serves those only inside its own apps: every other client —
+    API key or anonymous — is refused with 429 ``FreeUsageLimitError`` and a
+    Retry-After of up to a day (see opencode.ai/v2/docs/console/api/inference/:
+    "Free-tier chat models are only available from within OpenCode"), which
+    would otherwise lock an FCC route until the limit resets. Go's own
+    zero-cost models stay: the subscription includes them for any client.
+    """
     root = _mapping(payload, provider_name, "top-level object")
     provider = _mapping(
         root.get(provider_key),
@@ -120,6 +130,8 @@ def parse_open_code_catalog(
         )
         status = _model_status(model, provider_name, selector_id)
         if status in _HIDDEN_STATUSES:
+            continue
+        if exclude_free_tier and _is_free_tier_model(model):
             continue
 
         upstream_model_id = _required_string(
@@ -200,9 +212,11 @@ class OpenCodeCatalog:
         provider_name: str,
         admission: ProviderAdmissionController,
         client: httpx.AsyncClient | None = None,
+        exclude_free_tier: bool = False,
     ) -> None:
         self._provider_key = provider_key
         self._provider_name = provider_name
+        self._exclude_free_tier = exclude_free_tier
         self._admission = admission
         self._client = client or httpx.AsyncClient(
             proxy=config.proxy,
@@ -272,6 +286,7 @@ class OpenCodeCatalog:
                     payload,
                     provider_key=self._provider_key,
                     provider_name=self._provider_name,
+                    exclude_free_tier=self._exclude_free_tier,
                 )
             finally:
                 await response.aclose()
@@ -323,6 +338,27 @@ def _optional_package(
 
 def _optional_boolean(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
+
+
+def _is_free_tier_model(model: Mapping[object, object]) -> bool:
+    """Return whether one catalog entry is a zero-cost (free-tier) model.
+
+    The catalog prices the free-tier models at exactly zero per token. A
+    missing cost block, a partial one, or non-numeric fields mean the model
+    is not declared free — it is kept rather than dropped.
+    """
+    cost = model.get("cost")
+    if not isinstance(cost, Mapping):
+        return False
+    input_cost = cost.get("input")
+    output_cost = cost.get("output")
+    if isinstance(input_cost, bool) or isinstance(output_cost, bool):
+        return False
+    if not isinstance(input_cost, (int, float)) or not isinstance(
+        output_cost, (int, float)
+    ):
+        return False
+    return input_cost == 0 and output_cost == 0
 
 
 def _model_status(

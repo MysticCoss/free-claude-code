@@ -106,7 +106,7 @@ async def wire_client(
         provider = create_opencode_provider(
             make_provider_config(
                 api_key="test_opencode_key",
-                base_url="https://opencode.ai/zen/v1",
+                base_url="https://opencode.ai/inference/openai/v1",
             ),
             provider_id=provider_id,
             admission=immediate_admission(provider_name=provider_id),
@@ -169,7 +169,7 @@ def payload(ingress: str, provider_id: str, selector: str):
 async def test_upstream_always_receives_first_party_versioned_user_agent(
     provider_id: str, selector: str, ingress: str, header_name: str, user_agent: str
 ) -> None:
-    assert opencode_user_agent() == "opencode/1.18.32"
+    assert opencode_user_agent() == "opencode/latest/2.4.6/desktop"
 
     async def upstream(request: httpx2.Request):
         if request.headers.get_list("user-agent") != [_ua()]:
@@ -196,6 +196,12 @@ async def test_upstream_always_receives_first_party_versioned_user_agent(
         assert response.status_code == 200, response.text
         assert requests[-1].headers.get_list("user-agent") == [_ua()]
         assert requests[-1].headers["x-opencode-session"] == NATIVE_SESSION
+        assert requests[-1].headers["x-opencode-session-id"] == NATIVE_SESSION
+        assert requests[-1].headers["x-session-affinity"] == NATIVE_SESSION
+        assert requests[-1].headers["X-Session-Id"] == NATIVE_SESSION
+        assert requests[-1].headers["x-opencode-project"]
+        # The current official client no longer sends x-opencode-request.
+        assert "x-opencode-request" not in requests[-1].headers
         assert requests[-1].headers["authorization"] == "Bearer test_opencode_key"
         assert provider._client.default_headers["User-Agent"] == _ua()
         assert all(

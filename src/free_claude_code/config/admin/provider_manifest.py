@@ -61,8 +61,9 @@ _PROVIDER_FIELD_OVERRIDES: dict[str, ProviderFieldOverride] = {
     "OPENCODE_API_KEY": {
         "label": "OpenCode API Keys",
         "description": (
-            "OpenCode Zen curated gateway (opencode.ai/zen/v1) and OpenCode Go subscription "
-            "gateway (opencode.ai/zen/go/v1); single key from opencode.ai/auth."
+            "OpenCode Console inference gateway (opencode.ai/inference/openai/v1) and "
+            "OpenCode Go subscription gateway (opencode.ai/inference/go/openai/v1); "
+            "single key from opencode.ai/auth."
         ),
     },
     "AI_GATEWAY_API_KEY": {

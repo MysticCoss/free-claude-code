@@ -34,7 +34,14 @@ with HTTP 400 ``MissingSessionID``, and the free-tier Zen gateway answers
 403 ``FreeTierError`` without it, so a fallback is mandatory on both lanes.
 
 And :func:`opencode_request_headers`, the single builder for the
-``x-opencode-*`` header trio so the chat and responses transports cannot drift.
+``x-opencode-*`` header set the official client sends
+(packages/core/src/session/model-request.ts) so the chat and responses
+transports cannot drift: the conversation identity rides in
+``x-opencode-session``, ``x-opencode-session-id``, ``x-session-affinity``
+and ``X-Session-Id`` together, and a deterministic 40-hex project id —
+the shape of the CLI's ``sha1("directory:…")`` project ids — rides in
+``x-opencode-project``. The old ``x-opencode-request`` header is gone:
+the current official client does not send it.
 """
 
 import hashlib
@@ -124,11 +131,10 @@ def conversation_seed(request: MessagesRequest) -> str:
 def opencode_request_headers(
     claude_session_id: str | None,
     *,
-    request_id: str | None = None,
     fallback_seed: str | None = None,
     verbatim_session: bool = False,
 ) -> dict[str, str]:
-    """Build the ``x-opencode-*`` header trio for one upstream request.
+    """Build the ``x-opencode-*`` header set for one upstream request.
 
     ``fallback_seed`` (e.g. :func:`conversation_seed`) is mapped only when no
     client-forwarded session id exists. ``verbatim_session`` forwards a client
@@ -136,9 +142,13 @@ def opencode_request_headers(
     (``ses_<12hex><14alnum>``); anything else is mapped so the gateway never
     sees a non-conforming id. Mapping always applies to Claude-shaped ids
     extracted into ``fcc_session_id``. When no session identity exists at all
-    the session header is omitted entirely — an empty value is
+    every session header is omitted entirely — an empty value is
     wire-equivalent to absent for gateways but breaks the "no invented
-    identity" contract.
+    identity" contract. The same conversation identity is announced through
+    ``x-opencode-session``, ``x-opencode-session-id``, ``x-session-affinity``
+    and ``X-Session-Id``, and a deterministic 40-hex project id derived from
+    it rides in ``x-opencode-project`` — mirroring the official client, which
+    groups a conversation's requests under one project id.
     """
     if verbatim_session and claude_session_id:
         if _OPENCODE_SESSION_RE.match(claude_session_id):
@@ -152,6 +162,20 @@ def opencode_request_headers(
     headers = {"x-opencode-client": "desktop"}
     if session_id:
         headers["x-opencode-session"] = session_id
-    if request_id:
-        headers["x-opencode-request"] = request_id
+        headers["x-opencode-session-id"] = session_id
+        headers["x-session-affinity"] = session_id
+        headers["X-Session-Id"] = session_id
+        headers["x-opencode-project"] = _project_id(session_id)
     return headers
+
+
+def _project_id(session_id: str) -> str:
+    """Deterministic 40-hex project id for one conversation identity.
+
+    The official CLI derives project ids as ``sha1`` over stable strings
+    (``directory:<path>``, ``git-remote:<url>``, or a git root commit), so
+    every session of one project shares the value. FCC has no project
+    registry; hashing the conversation identity keeps the same per-project
+    stability on a value the gateway already accepts as opaque.
+    """
+    return hashlib.sha1(f"directory:{session_id}".encode()).hexdigest()
