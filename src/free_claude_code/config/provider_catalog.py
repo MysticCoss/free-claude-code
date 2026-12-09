@@ -29,8 +29,11 @@ LMSTUDIO_DEFAULT_BASE = "http://localhost:1234/v1"
 LLAMACPP_DEFAULT_BASE = "http://localhost:8080/v1"
 OLLAMA_DEFAULT_BASE = "http://localhost:11434"
 OLLAMA_CLOUD_DEFAULT_BASE = "https://ollama.com/v1"
-OPENCODE_ZEN_DEFAULT_BASE = "https://opencode.ai/zen/v1"
-OPENCODE_GO_DEFAULT_BASE = "https://opencode.ai/zen/go/v1"
+# Current Console inference gateways (https://opencode.ai/v2/docs/console/api/inference/).
+# OpenCode's legacy zen paths (/zen/v1, /zen/go/v1) are kept as redirects for old
+# clients; the official client speaks these /inference endpoints.
+OPENCODE_ZEN_DEFAULT_BASE = "https://opencode.ai/inference/openai/v1"
+OPENCODE_GO_DEFAULT_BASE = "https://opencode.ai/inference/go/openai/v1"
 VERCEL_AI_GATEWAY_DEFAULT_BASE = "https://ai-gateway.vercel.sh/v1"
 # Amazon Bedrock Mantle OpenAI-compatible endpoint. The base URL remains
 # configurable because API keys and model availability are region-scoped.

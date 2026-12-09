@@ -10,6 +10,7 @@ from free_claude_code.core.session_id import (
 )
 
 _OPENCODE_SESSION_RE = re.compile(r"ses_[0-9a-f]{12}[0-9A-Za-z]{14}\Z")
+_PROJECT_RE = re.compile(r"[0-9a-f]{40}\Z")
 GOLDEN = {
     "sess_abc-123": "ses_98cd96b77333egPHPVV7mm2Css",
     "claude-session-1": "ses_08d21ca82c5bRbm5LMECoMGALn",
@@ -59,13 +60,33 @@ def test_non_verbatim_always_maps() -> None:
     assert headers["x-opencode-session"] == claude_to_opencode_session_id(VALID_SESSION)
 
 
-def test_missing_session_omits_header_and_keeps_request_id() -> None:
-    headers = opencode_request_headers(None, request_id="req_1")
+def test_missing_session_omits_every_session_header() -> None:
+    headers = opencode_request_headers(None)
     assert "x-opencode-session" not in headers
-    assert headers == {
-        "x-opencode-client": "desktop",
-        "x-opencode-request": "req_1",
-    }
+    assert "x-opencode-session-id" not in headers
+    assert "x-session-affinity" not in headers
+    assert "X-Session-Id" not in headers
+    assert "x-opencode-project" not in headers
+    assert headers == {"x-opencode-client": "desktop"}
+
+
+def test_session_identity_rides_every_official_header() -> None:
+    headers = opencode_request_headers(VALID_SESSION, verbatim_session=True)
+    assert headers["x-opencode-session"] == VALID_SESSION
+    assert headers["x-opencode-session-id"] == VALID_SESSION
+    assert headers["x-session-affinity"] == VALID_SESSION
+    assert headers["X-Session-Id"] == VALID_SESSION
+    assert _PROJECT_RE.fullmatch(headers["x-opencode-project"])
+    # The current official client dropped this header; FCC must not send it.
+    assert "x-opencode-request" not in headers
+
+
+def test_project_id_is_deterministic_per_conversation() -> None:
+    first = opencode_request_headers("conversation-a")
+    repeat = opencode_request_headers("conversation-a")
+    other = opencode_request_headers("conversation-b")
+    assert first["x-opencode-project"] == repeat["x-opencode-project"]
+    assert first["x-opencode-project"] != other["x-opencode-project"]
 
 
 def test_fallback_seed_used_only_without_session() -> None:

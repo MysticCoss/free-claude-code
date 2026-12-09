@@ -19,8 +19,12 @@ def _stale_version_cache(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_user_agent_is_versioned_product_token() -> None:
-    assert ua.opencode_user_agent() == "opencode/1.18.32"
-    assert ua.FALLBACK_VERSION == "1.18.32"
+    assert (
+        ua.opencode_user_agent()
+        == f"opencode/{ua.OPENCODE_CHANNEL}/{ua.FALLBACK_VERSION}/{ua.OPENCODE_CLIENT_NAME}"
+    )
+    assert ua.opencode_user_agent() == "opencode/latest/2.4.6/desktop"
+    assert ua.FALLBACK_VERSION == "2.4.6"
 
 
 @pytest.mark.parametrize(
@@ -94,7 +98,7 @@ async def test_fresh_cache_skips_network(monkeypatch: pytest.MonkeyPatch) -> Non
 async def test_github_primary_updates_version(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _patch_fetch(monkeypatch, github="9.9.9")
     assert await ua.ensure_opencode_version() == "9.9.9"
-    assert ua.opencode_user_agent() == "opencode/9.9.9"
+    assert ua.opencode_user_agent() == "opencode/latest/9.9.9/desktop"
     assert calls == ["github"]
 
 

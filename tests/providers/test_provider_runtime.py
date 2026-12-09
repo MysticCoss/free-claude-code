@@ -951,7 +951,10 @@ async def test_opencode_zen_provider_config_uses_explicit_id_and_name() -> None:
         )
 
     assert isinstance(provider, OpenCodeProvider)
-    assert str(provider._client.base_url).rstrip("/") == "https://opencode.ai/zen/v1"
+    assert (
+        str(provider._client.base_url).rstrip("/")
+        == "https://opencode.ai/inference/openai/v1"
+    )
     assert provider._opencode_profile.provider_name == "OPENCODE_ZEN"
     assert provider._client.api_key == "test_opencode_key"
     assert provider._responses._admission is provider._chat._admission
@@ -969,7 +972,10 @@ async def test_opencode_go_provider_config_uses_correct_base_url_and_name() -> N
         )
 
     assert isinstance(provider, OpenCodeProvider)
-    assert str(provider._client.base_url).rstrip("/") == "https://opencode.ai/zen/go/v1"
+    assert (
+        str(provider._client.base_url).rstrip("/")
+        == "https://opencode.ai/inference/go/openai/v1"
+    )
     assert provider._opencode_profile.provider_name == "OPENCODE_GO"
     assert provider._client.api_key == "test_opencode_key"
     assert provider._responses._admission is provider._chat._admission
