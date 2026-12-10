@@ -315,7 +315,13 @@ For another API endpoint, open **Providers → Custom providers → Add provider
   is for local, personal, interactive coding-agent use under the
   [Coding Plan terms](https://www.alibabacloud.com/help/en/model-studio/coding-plan).
 - OpenCode Zen and OpenCode Go share `OPENCODE_API_KEY` but use the explicit
-  `opencode_zen/` and `opencode_go/` model prefixes.
+  `opencode_zen/` and `opencode_go/` model prefixes. Zen's zero-cost models
+  (for example `opencode_zen/deepseek-v4.1-flash-free`) are served only to
+  clients that reproduce the official app's wire identity, so FCC routes them
+  through a small local Bun reverse proxy: the pinned Bun 1.3.14 runtime is
+  downloaded once (~38 MB, SHA-256 verified) on first use. Set
+  `FCC_OPENCODE_BUN` to reuse an existing Bun binary or
+  `FCC_OPENCODE_BUN_CACHE` to move that cache.
 - For Amazon Bedrock, set `BEDROCK_BASE_URL` to the URL for the same region as
   the API key and select one of the listed models.
 - Vertex AI uses Google Application Default Credentials instead of an API key.

@@ -2,9 +2,10 @@
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Callable
 from copy import deepcopy
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import httpx
 import httpx2
@@ -43,11 +44,17 @@ from free_claude_code.providers.opencode import (
     OpenCodeProvider,
     create_opencode_provider,
 )
+from free_claude_code.providers.opencode.bun_transport import OpenCodeBunTransport
 from free_claude_code.providers.opencode.catalog import (
     OPENCODE_CATALOG_URL,
     OpenCodeCatalog,
+    OpenCodeModelRoute,
     OpenCodeUpstreamTransport,
     parse_open_code_catalog,
+)
+from free_claude_code.providers.opencode.free_tier import (
+    free_tier_prompt,
+    session_id_is_fresh,
 )
 from free_claude_code.providers.opencode.provider import _PROFILES
 from free_claude_code.providers.opencode.user_agent import opencode_user_agent
@@ -379,6 +386,27 @@ def wire_tool_names(content: bytes) -> set[str]:
     return names
 
 
+def wire_system_prompt(content: bytes) -> str:
+    """The system prompt carried by one Chat or Responses wire request."""
+    payload = decode_object(content)
+    instructions = payload.get("instructions")
+    if isinstance(instructions, str):
+        return instructions
+    for message in object_array(payload.get("messages") or []):
+        if message.get("role") not in ("system", "developer"):
+            continue
+        content_field = message.get("content")
+        if isinstance(content_field, str):
+            return content_field
+        parts = object_array(content_field or [])
+        return "".join(
+            string_payload(part.get("text"))
+            for part in parts
+            if part.get("type") == "text"
+        )
+    return ""
+
+
 @pytest.mark.parametrize("provider_id", ["opencode_zen", "opencode_go"])
 def test_client_identifies_as_first_party_opencode_user_agent(
     provider_id: str,
@@ -631,26 +659,11 @@ def _free_tier_payload(provider_key: str = "opencode") -> dict[str, object]:
     )
 
 
-def test_catalog_excludes_free_tier_models_when_requested() -> None:
+def test_catalog_tags_zero_cost_models_instead_of_dropping_them() -> None:
     snapshot = parse_open_code_catalog(
         _free_tier_payload(),
         provider_key="opencode",
         provider_name="OPENCODE_ZEN",
-        exclude_free_tier=True,
-    )
-
-    assert set(snapshot.routes) == {
-        "paid-selector",
-        "zero-input-only-selector",
-        "costless-selector",
-    }
-
-
-def test_catalog_keeps_free_tier_models_by_default() -> None:
-    snapshot = parse_open_code_catalog(
-        _free_tier_payload(provider_key="opencode-go"),
-        provider_key="opencode-go",
-        provider_name="OPENCODE_GO",
     )
 
     assert set(snapshot.routes) == {
@@ -660,11 +673,27 @@ def test_catalog_keeps_free_tier_models_by_default() -> None:
         "zero-input-only-selector",
         "costless-selector",
     }
+    assert snapshot.routes["free-selector"].is_free_tier is True
+    assert snapshot.routes["free-responses-selector"].is_free_tier is True
+    assert snapshot.routes["paid-selector"].is_free_tier is False
+    assert snapshot.routes["zero-input-only-selector"].is_free_tier is False
+    assert snapshot.routes["costless-selector"].is_free_tier is False
 
 
-def test_zen_profile_excludes_free_tier_but_go_keeps_it() -> None:
-    assert _PROFILES["opencode_zen"].exclude_free_tier is True
-    assert _PROFILES["opencode_go"].exclude_free_tier is False
+def test_catalog_keeps_free_tier_models_for_go_too() -> None:
+    snapshot = parse_open_code_catalog(
+        _free_tier_payload(provider_key="opencode-go"),
+        provider_key="opencode-go",
+        provider_name="OPENCODE_GO",
+    )
+
+    assert snapshot.routes["free-selector"].is_free_tier is True
+    assert snapshot.routes["paid-selector"].is_free_tier is False
+
+
+def test_zen_profile_uses_free_tier_gate_but_go_does_not() -> None:
+    assert _PROFILES["opencode_zen"].free_tier_gate is True
+    assert _PROFILES["opencode_go"].free_tier_gate is False
 
 
 @pytest.mark.asyncio
@@ -802,6 +831,148 @@ async def test_chat_catalog_route_uses_existing_chat_transport_and_upstream_id()
     events = parse_sse_text(body)
     assert_anthropic_stream_contract(events)
     assert text_content(events) == "chat-ok"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ingress", ["messages", "responses", "chat", "gemini"])
+async def test_zen_free_model_uses_bun_lane_with_official_wire_identity(
+    ingress: str,
+) -> None:
+    provider, generation_requests, _catalog = _provider_with_wire_transports(
+        _free_tier_payload()
+    )
+    generation_client = provider._client
+    create_client = MagicMock(return_value=generation_client)
+    try:
+        with (
+            patch(
+                "free_claude_code.providers.opencode.provider.create_chat_client",
+                create_client,
+            ),
+            patch.object(
+                OpenCodeBunTransport,
+                "ensure_base_url",
+                AsyncMock(return_value="http://127.0.0.1:9999/inference/openai/v1"),
+            ),
+        ):
+            await _collect_ingress(provider, ingress, "free-selector")
+    finally:
+        await provider.cleanup()
+
+    assert create_client.call_count == 1
+    assert (
+        create_client.call_args.kwargs["base_url"]
+        == "http://127.0.0.1:9999/inference/openai/v1"
+    )
+    assert create_client.call_args.kwargs["use_proxy"] is False
+    request = generation_requests[0]
+    session = request.headers["x-opencode-session"]
+    assert re.fullmatch(r"ses_[0-9a-f]{12}[0-9A-Za-z]{14}", session)
+    assert session_id_is_fresh(session)
+    assert request.headers["x-opencode-session-id"] == session
+    assert re.fullmatch(
+        r"msg_[0-9a-f]{12}[0-9A-Za-z]{14}", request.headers["x-opencode-request"]
+    )
+    assert re.fullmatch(r"[0-9a-f]{40}", request.headers["x-opencode-project"])
+    assert wire_system_prompt(request.content) == free_tier_prompt("free-upstream")
+
+
+@pytest.mark.asyncio
+async def test_zen_free_responses_route_prepends_instructions() -> None:
+    provider, generation_requests, _catalog = _provider_with_wire_transports(
+        _free_tier_payload()
+    )
+    create_client = MagicMock(return_value=provider._client)
+    try:
+        with (
+            patch(
+                "free_claude_code.providers.opencode.provider.create_chat_client",
+                create_client,
+            ),
+            patch.object(
+                OpenCodeBunTransport,
+                "ensure_base_url",
+                AsyncMock(return_value="http://127.0.0.1:9999/inference/openai/v1"),
+            ),
+        ):
+            await _collect_responses(provider, "free-responses-selector")
+    finally:
+        await provider.cleanup()
+
+    assert [request.url.path for request in generation_requests] == [
+        "/inference/openai/v1/responses"
+    ]
+    payload = decode_object(generation_requests[0].content)
+    assert payload["instructions"] == free_tier_prompt("free-responses-upstream")
+    assert payload["model"] == "free-responses-upstream"
+
+
+@pytest.mark.asyncio
+async def test_zen_paid_route_does_not_start_the_free_lane() -> None:
+    provider, generation_requests, _catalog = _provider_with_wire_transports(
+        _free_tier_payload()
+    )
+    create_client = MagicMock(return_value=provider._client)
+    try:
+        with patch(
+            "free_claude_code.providers.opencode.provider.create_chat_client",
+            create_client,
+        ):
+            await _collect(provider, "paid-selector")
+    finally:
+        await provider.cleanup()
+
+    assert create_client.call_count == 0
+    assert not wire_system_prompt(generation_requests[0].content).startswith(
+        "You are opencode"
+    )
+
+
+@pytest.mark.asyncio
+async def test_free_lane_replaces_stale_client_session_with_fresh_id() -> None:
+    provider, _requests, _catalog = _provider_with_wire_transports(_free_tier_payload())
+    try:
+        headers = provider._upstream_headers(
+            {"x-claude-code-session-id": "ses_000000000000AAAAAAAAAAAAAA"},
+            _request("free-selector"),
+            free_tier=True,
+            request_id="req_opencode",
+        )
+    finally:
+        await provider.cleanup()
+
+    session = headers["x-opencode-session"]
+    assert session != "ses_000000000000AAAAAAAAAAAAAA"
+    assert session_id_is_fresh(session)
+    assert headers["x-opencode-session-id"] == session
+    assert headers["x-opencode-request"].startswith("msg_")
+
+
+def test_go_free_tagged_route_never_uses_the_free_lane() -> None:
+    with (
+        patch(
+            "free_claude_code.providers.openai_chat.client.AsyncOpenAI"
+        ) as mock_openai,
+        patch("httpx.AsyncClient"),
+    ):
+        provider = create_opencode_provider(
+            _config(),
+            provider_id="opencode_go",
+            admission=immediate_admission(provider_name="opencode_go"),
+        )
+
+    route = OpenCodeModelRoute(
+        selector_id="free",
+        upstream_model_id="free-upstream",
+        transport=OpenCodeUpstreamTransport.CHAT_COMPLETIONS,
+        supports_thinking=False,
+        input_modalities=None,
+        context_window_tokens=None,
+        max_output_tokens=None,
+        is_free_tier=True,
+    )
+    assert provider._uses_free_lane(route) is False
+    assert mock_openai.call_count == 1
 
 
 @pytest.mark.asyncio
