@@ -50,6 +50,7 @@ class OpenCodeModelRoute:
     context_window_tokens: int | None
     max_output_tokens: int | None
     supports_encrypted_reasoning: bool = True
+    is_free_tier: bool = False
 
     @property
     def model_info(self) -> ProviderModelInfo:
@@ -82,17 +83,14 @@ def parse_open_code_catalog(
     *,
     provider_key: str,
     provider_name: str,
-    exclude_free_tier: bool = False,
 ) -> OpenCodeCatalogSnapshot:
     """Parse one provider section without publishing a partial snapshot.
 
-    ``exclude_free_tier`` drops the zero-cost models from the section.
-    OpenCode serves those only inside its own apps: every other client —
-    API key or anonymous — is refused with 429 ``FreeUsageLimitError`` and a
-    Retry-After of up to a day (see opencode.ai/v2/docs/console/api/inference/:
-    "Free-tier chat models are only available from within OpenCode"), which
-    would otherwise lock an FCC route until the limit resets. Go's own
-    zero-cost models stay: the subscription includes them for any client.
+    Zero-cost entries stay in the catalog and are tagged ``is_free_tier``.
+    Zen's free-tier routes are served only to clients that satisfy the
+    gateway's wire gate (Bun TLS, official preamble, recent descending
+    session id); the provider adds those when routing such a model. Go's
+    zero-cost models are included in the subscription and need none of it.
     """
     root = _mapping(payload, provider_name, "top-level object")
     provider = _mapping(
@@ -131,8 +129,7 @@ def parse_open_code_catalog(
         status = _model_status(model, provider_name, selector_id)
         if status in _HIDDEN_STATUSES:
             continue
-        if exclude_free_tier and _is_free_tier_model(model):
-            continue
+        is_free_tier = _is_free_tier_model(model)
 
         upstream_model_id = _required_string(
             model.get("id"),
@@ -189,6 +186,7 @@ def parse_open_code_catalog(
             # this caller" (can1357/oh-my-pi#11928). Such routes must not
             # request or replay encrypted reasoning.
             supports_encrypted_reasoning="muse-spark" not in upstream_model_id,
+            is_free_tier=is_free_tier,
         )
         routes[selector_id] = route
 
@@ -212,11 +210,9 @@ class OpenCodeCatalog:
         provider_name: str,
         admission: ProviderAdmissionController,
         client: httpx.AsyncClient | None = None,
-        exclude_free_tier: bool = False,
     ) -> None:
         self._provider_key = provider_key
         self._provider_name = provider_name
-        self._exclude_free_tier = exclude_free_tier
         self._admission = admission
         self._client = client or httpx.AsyncClient(
             proxy=config.proxy,
@@ -286,7 +282,6 @@ class OpenCodeCatalog:
                     payload,
                     provider_key=self._provider_key,
                     provider_name=self._provider_name,
-                    exclude_free_tier=self._exclude_free_tier,
                 )
             finally:
                 await response.aclose()
@@ -345,7 +340,7 @@ def _is_free_tier_model(model: Mapping[object, object]) -> bool:
 
     The catalog prices the free-tier models at exactly zero per token. A
     missing cost block, a partial one, or non-numeric fields mean the model
-    is not declared free — it is kept rather than dropped.
+    is not declared free.
     """
     cost = model.get("cost")
     if not isinstance(cost, Mapping):

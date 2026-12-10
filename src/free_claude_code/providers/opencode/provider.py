@@ -1,5 +1,6 @@
 """OpenCode provider with catalog-driven Chat/Responses dispatch."""
 
+import asyncio
 import json
 import sys
 from collections.abc import AsyncIterator, Mapping
@@ -7,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import override
 
 import httpx
+from openai import AsyncOpenAI
 
 from free_claude_code.application.errors import InvalidRequestError
 from free_claude_code.application.model_metadata import ProviderModelInfo
@@ -41,12 +43,14 @@ from free_claude_code.providers.openai_chat import (
 )
 from free_claude_code.providers.openai_responses import OpenAIResponsesTransport
 
+from .bun_transport import OpenCodeBunTransport
 from .catalog import (
     OpenCodeCatalog,
     OpenCodeCatalogSnapshot,
     OpenCodeModelRoute,
     OpenCodeUpstreamTransport,
 )
+from .free_tier import apply_free_tier_prompt, free_tier_request_headers
 from .user_agent import ensure_opencode_version, opencode_user_agent
 
 type _OpenCodeRequest = (
@@ -114,7 +118,7 @@ class OpenCodeProfile:
     provider_name: str
     catalog_key: str
     chat_profile: OpenAIChatProfile
-    exclude_free_tier: bool = False
+    free_tier_gate: bool = False
 
 
 def _profile(
@@ -122,17 +126,18 @@ def _profile(
     provider_name: str,
     catalog_key: str,
     *,
-    exclude_free_tier: bool = False,
+    free_tier_gate: bool = False,
 ) -> OpenCodeProfile:
     return OpenCodeProfile(
         provider_id=provider_id,
         provider_name=provider_name,
         catalog_key=catalog_key,
-        # Zen's zero-cost models are free-tier: OpenCode serves them only
-        # inside its own apps and refuses every other client with 429
-        # FreeUsageLimitError, so FCC must not offer them as routes. Go's
-        # zero-cost models are included in the subscription and stay.
-        exclude_free_tier=exclude_free_tier,
+        # Zen's zero-cost models are served only to clients that reproduce
+        # the official app's wire identity: Bun's TLS stack, the official
+        # agent preamble and a recent descending session id. The provider
+        # adds all three for such routes. Go's zero-cost models are included
+        # in the subscription and need none of it.
+        free_tier_gate=free_tier_gate,
         chat_profile=OpenAIChatProfile(
             OpenAIChatRequestPolicy(
                 provider_name=provider_name,
@@ -146,7 +151,7 @@ def _profile(
 
 _PROFILES = {
     "opencode_zen": _profile(
-        "opencode_zen", "OPENCODE_ZEN", "opencode", exclude_free_tier=True
+        "opencode_zen", "OPENCODE_ZEN", "opencode", free_tier_gate=True
     ),
     "opencode_go": _profile("opencode_go", "OPENCODE_GO", "opencode-go"),
 }
@@ -165,38 +170,58 @@ class OpenCodeProvider(BaseProvider):
         catalog_client: httpx.AsyncClient | None = None,
     ) -> None:
         super().__init__(config, history_cache=history_cache)
+        self._admission = admission
+        self._opencode_profile = profile
         self._client = create_chat_client(
             config,
             base_url=profile.chat_profile.base_url(config.base_url).rstrip("/"),
             provider_name=profile.provider_name,
             default_headers={"User-Agent": opencode_user_agent()},
         )
-        self._chat = OpenAIChatTransport(
-            client=self._client,
-            admission=admission,
-            history_cache=self._history_cache,
-            behavior=OpenAIChatBehavior(profile.chat_profile),
-            read_timeout_s=config.http_read_timeout,
-            log_raw_sse_events=config.log_raw_sse_events,
-            log_api_error_tracebacks=config.log_api_error_tracebacks,
-        )
-        self._opencode_profile = profile
+        self._chat = self._make_chat_transport(self._client)
+        self._responses = self._make_responses_transport(self._client)
         self._catalog = OpenCodeCatalog(
             config,
             provider_key=profile.catalog_key,
             provider_name=profile.provider_name,
             admission=admission,
             client=catalog_client,
-            exclude_free_tier=profile.exclude_free_tier,
         )
-        self._responses = OpenAIResponsesTransport(
-            client=self._client,
-            admission=admission,
+        self._bun = (
+            OpenCodeBunTransport(
+                config,
+                base_url=profile.chat_profile.base_url(config.base_url),
+            )
+            if profile.free_tier_gate
+            else None
+        )
+        self._free_client: AsyncOpenAI | None = None
+        self._free_chat: OpenAIChatTransport | None = None
+        self._free_responses: OpenAIResponsesTransport | None = None
+        self._free_lane_lock = asyncio.Lock()
+
+    def _make_chat_transport(self, client: AsyncOpenAI) -> OpenAIChatTransport:
+        return OpenAIChatTransport(
+            client=client,
+            admission=self._admission,
             history_cache=self._history_cache,
-            provider_name=profile.provider_name,
-            read_timeout_s=config.http_read_timeout,
-            log_raw_sse_events=config.log_raw_sse_events,
-            log_api_error_tracebacks=config.log_api_error_tracebacks,
+            behavior=OpenAIChatBehavior(self._opencode_profile.chat_profile),
+            read_timeout_s=self._config.http_read_timeout,
+            log_raw_sse_events=self._config.log_raw_sse_events,
+            log_api_error_tracebacks=self._config.log_api_error_tracebacks,
+        )
+
+    def _make_responses_transport(
+        self, client: AsyncOpenAI
+    ) -> OpenAIResponsesTransport:
+        return OpenAIResponsesTransport(
+            client=client,
+            admission=self._admission,
+            history_cache=self._history_cache,
+            provider_name=self._opencode_profile.provider_name,
+            read_timeout_s=self._config.http_read_timeout,
+            log_raw_sse_events=self._config.log_raw_sse_events,
+            log_api_error_tracebacks=self._config.log_api_error_tracebacks,
             tool_policy=ResponsesToolPolicy(
                 custom_tools_as_functions=True,
                 explicit_search_parameters=True,
@@ -206,17 +231,50 @@ class OpenCodeProvider(BaseProvider):
             ),
         )
 
+    async def _transports(
+        self, *, free_tier: bool
+    ) -> tuple[OpenAIChatTransport, OpenAIResponsesTransport]:
+        """Select the direct lane or the Bun-backed free-tier lane."""
+        if not free_tier:
+            return self._chat, self._responses
+        if self._free_chat is not None and self._free_responses is not None:
+            return self._free_chat, self._free_responses
+        async with self._free_lane_lock:
+            if self._free_chat is None or self._free_responses is None:
+                assert self._bun is not None
+                base_url = await self._bun.ensure_base_url()
+                self._free_client = create_chat_client(
+                    self._config,
+                    base_url=base_url,
+                    provider_name=self._opencode_profile.provider_name,
+                    default_headers={"User-Agent": opencode_user_agent()},
+                    # The sidecar is on loopback; the outer proxy belongs to
+                    # the Bun process that talks to opencode.ai.
+                    use_proxy=False,
+                )
+                self._free_chat = self._make_chat_transport(self._free_client)
+                self._free_responses = self._make_responses_transport(self._free_client)
+            return self._free_chat, self._free_responses
+
     async def cleanup(self) -> None:
-        """Close both owned clients even when one cleanup fails."""
+        """Close owned clients and the optional Bun sidecar."""
         errors: list[Exception] = []
-        try:
-            await self._client.close()
-        except Exception as exc:
-            errors.append(exc)
+        for closeable in (self._free_client, self._client):
+            if closeable is None:
+                continue
+            try:
+                await closeable.close()
+            except Exception as exc:
+                errors.append(exc)
         try:
             await self._catalog.cleanup()
         except Exception as exc:
             errors.append(exc)
+        if self._bun is not None:
+            try:
+                await self._bun.cleanup()
+            except Exception as exc:
+                errors.append(exc)
         if len(errors) == 1:
             raise errors[0]
         if errors:
@@ -226,11 +284,54 @@ class OpenCodeProvider(BaseProvider):
         snapshot = await self._catalog.refresh()
         return snapshot.model_infos
 
+    def _uses_free_lane(self, route: OpenCodeModelRoute) -> bool:
+        """Return whether this route must reproduce the official wire identity."""
+        return route.is_free_tier and self._opencode_profile.free_tier_gate
+
+    _SESSION_HEADER_NAMES = (
+        "x-opencode-session",
+        "session-id",
+        "x-session-id",
+        "x-claude-code-session-id",
+        "session_id",
+        "x-grok-session-id",
+        "x-meta-ai-gateway-session-id",
+        "x-tbh-session-id",
+        "x-fcc-launch-id",
+    )
+
+    def _header_candidate(self, request_headers: Mapping[str, str]) -> str | None:
+        """Return the first non-empty client session header, if any."""
+        headers = {name.lower(): value for name, value in request_headers.items()}
+        for name in self._SESSION_HEADER_NAMES:
+            candidate = headers.get(name)
+            if candidate and candidate.strip():
+                return candidate.strip()
+        return None
+
+    def _identity_seed(
+        self,
+        request_headers: Mapping[str, str],
+        request: _OpenCodeRequest | None,
+    ) -> str | None:
+        """Return the conversation identity used to derive session headers."""
+        candidate = self._header_candidate(request_headers)
+        if candidate is not None:
+            return candidate
+        if isinstance(request, MessagesRequest):
+            return request.fcc_session_id or _fallback_seed(request)
+        if request is not None:
+            return _fallback_seed(request)
+        return None
+
     def _upstream_headers(
         self,
         request_headers: Mapping[str, str],
         request: _OpenCodeRequest | None = None,
-    ) -> Mapping[str, str]:
+        *,
+        free_tier: bool = False,
+        request_id: str | None = None,
+    ) -> dict[str, str]:
         """Build the ``x-opencode-*`` header set for one upstream request.
 
         A session value the client already addressed to opencode in the
@@ -247,29 +348,28 @@ class OpenCodeProvider(BaseProvider):
         id repeated across ``x-opencode-session``, ``x-opencode-session-id``,
         ``x-session-affinity`` and ``X-Session-Id``, plus a deterministic
         40-hex ``x-opencode-project``.
+
+        On the free lane the client's value is only a *seed*, never a
+        forwarded id: the gate needs a recent descending ``ses_`` timestamp,
+        which a client-mapped id lacks. :func:`free_tier_request_headers`
+        generates a proper one and keeps it stable per conversation.
         """
 
-        headers = {name.lower(): value for name, value in request_headers.items()}
-
-        for name in (
-            "x-opencode-session",
-            "session-id",
-            "x-session-id",
-            "x-claude-code-session-id",
-            "session_id",
-            "x-grok-session-id",
-            "x-meta-ai-gateway-session-id",
-            "x-tbh-session-id",
-            "x-fcc-launch-id",
-        ):
-            candidate = headers.get(name)
-            if candidate and candidate.strip():
-                upstream_headers = opencode_request_headers(
-                    candidate,
-                    verbatim_session=True,
-                )
-                upstream_headers["User-Agent"] = opencode_user_agent()
-                return upstream_headers
+        seed = self._identity_seed(request_headers, request)
+        if free_tier:
+            upstream_headers = free_tier_request_headers(
+                seed or request_id or "",
+            )
+            upstream_headers["User-Agent"] = opencode_user_agent()
+            return upstream_headers
+        candidate = self._header_candidate(request_headers)
+        if candidate is not None:
+            upstream_headers = opencode_request_headers(
+                candidate,
+                verbatim_session=True,
+            )
+            upstream_headers["User-Agent"] = opencode_user_agent()
+            return upstream_headers
         session_id: str | None = None
         if isinstance(request, MessagesRequest):
             session_id = request.fcc_session_id or None
@@ -295,19 +395,29 @@ class OpenCodeProvider(BaseProvider):
         await ensure_opencode_version(proxy=self._config.proxy)
         snapshot = await self._catalog.snapshot(request_id=call.request_id)
         route = self._require_route(snapshot, request.model)
-        routed = _ensure_messages_tools(_routed_messages_request(request, route))
+        free_tier = self._uses_free_lane(route)
+        routed = _routed_messages_request(request, route)
+        if free_tier:
+            routed = apply_free_tier_prompt(routed, route.upstream_model_id)
+        routed = _ensure_messages_tools(routed)
         routed_call = replace(call, model_info=route.model_info)
-        extra_headers = self._upstream_headers(call.request_headers, request)
+        extra_headers = self._upstream_headers(
+            call.request_headers,
+            request,
+            free_tier=free_tier,
+            request_id=call.request_id,
+        )
+        chat, responses = await self._transports(free_tier=free_tier)
         selected_stream: AsyncIterator[StreamOutput] | None = None
         try:
             if route.transport is OpenCodeUpstreamTransport.RESPONSES:
-                selected_stream = self._responses.stream_messages(
+                selected_stream = responses.stream_messages(
                     routed,
                     replace(routed_call, reasoning=_wire_reasoning(call.reasoning)),
                     extra_headers=extra_headers,
                 )
             else:
-                selected_stream = self._chat.stream_messages(
+                selected_stream = chat.stream_messages(
                     routed, routed_call, extra_headers=extra_headers
                 )
             async for event in selected_stream:
@@ -346,40 +456,50 @@ class OpenCodeProvider(BaseProvider):
         await ensure_opencode_version(proxy=self._config.proxy)
         snapshot = await self._catalog.snapshot(request_id=call.request_id)
         route = self._require_route(snapshot, request.model)
-        routed = _ensure_openai_tools(
-            request.model_copy(update={"model": route.upstream_model_id}, deep=True)
+        free_tier = self._uses_free_lane(route)
+        routed = request.model_copy(
+            update={"model": route.upstream_model_id}, deep=True
         )
-        extra_headers = self._upstream_headers(call.request_headers, request)
+        if free_tier:
+            routed = apply_free_tier_prompt(routed, route.upstream_model_id)
+        routed = _ensure_openai_tools(routed)
+        extra_headers = self._upstream_headers(
+            call.request_headers,
+            request,
+            free_tier=free_tier,
+            request_id=call.request_id,
+        )
         routed_call = replace(call, model_info=route.model_info)
         wire_call = replace(routed_call, reasoning=_wire_reasoning(call.reasoning))
+        chat, responses = await self._transports(free_tier=free_tier)
         selected_stream: AsyncIterator[StreamOutput] | None = None
         try:
             responses_upstream = route.transport is OpenCodeUpstreamTransport.RESPONSES
             if isinstance(routed, ChatRequest):
                 if responses_upstream:
-                    selected_stream = self._responses.stream_chat(
+                    selected_stream = responses.stream_chat(
                         routed,
                         wire_call,
                         extra_headers=extra_headers,
                         include_thoughts=call.reasoning.output_enabled,
                     )
                 else:
-                    selected_stream = self._chat.stream_chat(
+                    selected_stream = chat.stream_chat(
                         routed, call, extra_headers=extra_headers
                     )
             elif isinstance(routed, GeminiRequest):
-                transport = self._responses if responses_upstream else self._chat
+                transport = responses if responses_upstream else chat
                 selected_stream = transport.stream_gemini(
                     routed,
                     wire_call if responses_upstream else routed_call,
                     extra_headers=extra_headers,
                 )
             elif responses_upstream:
-                selected_stream = self._responses.stream_responses(
+                selected_stream = responses.stream_responses(
                     routed, wire_call, extra_headers=extra_headers
                 )
             else:
-                selected_stream = self._chat.stream_responses(
+                selected_stream = chat.stream_responses(
                     routed, call, extra_headers=extra_headers
                 )
             async for event in selected_stream:

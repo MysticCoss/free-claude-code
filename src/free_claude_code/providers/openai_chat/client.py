@@ -17,6 +17,7 @@ def create_chat_client(
     provider_name: str,
     default_headers: Mapping[str, str] | None = None,
     api_key_provider: OpenAIAsyncCredentialProvider | None = None,
+    use_proxy: bool = True,
 ) -> AsyncOpenAI:
     """Create a provider-owned SDK client with FCC's existing HTTP policy."""
     if config.api_key is None and api_key_provider is None:
@@ -28,7 +29,7 @@ def create_chat_client(
         write=config.http_write_timeout,
     )
     http_client = None
-    if config.proxy:
+    if config.proxy and use_proxy:
         http_client = DefaultAsyncHttpx2Client(proxy=config.proxy, timeout=timeout)
     return AsyncOpenAI(
         api_key=api_key_provider or config.api_key,

@@ -165,11 +165,11 @@ def opencode_request_headers(
         headers["x-opencode-session-id"] = session_id
         headers["x-session-affinity"] = session_id
         headers["X-Session-Id"] = session_id
-        headers["x-opencode-project"] = _project_id(session_id)
+        headers["x-opencode-project"] = opencode_project_id(session_id)
     return headers
 
 
-def _project_id(session_id: str) -> str:
+def opencode_project_id(session_id: str) -> str:
     """Deterministic 40-hex project id for one conversation identity.
 
     The official CLI derives project ids as ``sha1`` over stable strings
