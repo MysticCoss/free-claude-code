@@ -426,8 +426,9 @@ async def list_models(
 ):
     """List the model ids this proxy advertises to compatible clients.
 
-    Requests accepted on the dedicated Claude Desktop 3P listener default
-    to the desktop view; explicit query/header selections still win.
+    Claude Desktop's own requests, and any accepted on the dedicated
+    Claude Desktop 3P listener, default to the desktop view; explicit
+    query/header selections still win.
     """
     trace_event(stage="ingress", event="free_claude_code.api.models.list", source="api")
     snapshot = services.requests.catalog_snapshot()

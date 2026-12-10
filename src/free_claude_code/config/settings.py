@@ -197,11 +197,12 @@ class Settings(BaseModel):
     )
 
     # ==================== Claude Desktop 3P ====================
-    # Claude Desktop's 3P model mode only lists ids matching claude-* /
-    # anthropic/claude-*. When enabled, FCC starts a dedicated second
-    # listener (see CLAUDE_DESKTOP_PORT) whose /v1/models advertises each
+    # Claude Desktop's 3P model mode drops ids that do not look like
+    # Claude's. When enabled, FCC starts a dedicated second listener (see
+    # CLAUDE_DESKTOP_PORT) whose /v1/models advertises each
     # configured/discovered model in the desktop-safe encoded form. The
-    # main PORT stays untouched.
+    # main PORT gives that form only to Claude Desktop itself, by its user
+    # agent, with or without this setting.
     enable_claude_desktop_3p: bool = Field(
         default=False, validation_alias="ENABLE_CLAUDE_DESKTOP_3P"
     )

@@ -22,6 +22,8 @@ from free_claude_code.core.gateway_model_ids import (
         "zai/glm-5",
         "m/ab",
         "opencode_go/muse-spark-1.3-contributor-free",
+        "opencode_zen/minimax-m2.5",
+        "open_router/meta-llama/llama-4-maverick",
     ],
 )
 @pytest.mark.parametrize("no_thinking", [False, True])
@@ -62,6 +64,13 @@ def test_desktop_munging_matches_documented_scheme(ref: str, munged: str) -> Non
         "d",
         # A hyphen where the codec would never emit one.
         "-eepseek",
+        # Spelled-out refs need a hyphen before every character.
+        "-",
+        "-a-",
+        "-ab",
+        "-a-bc",
+        # A readable munging the codec would never emit for its ref.
+        "ab+",
         # Non-ref payload that must not decode to a provider/model pair.
         "noprovider",
     ],

@@ -1,5 +1,6 @@
 """FastAPI dependencies for the explicit runtime service boundary."""
 
+import re
 import secrets
 from collections.abc import Sequence
 
@@ -34,13 +35,22 @@ def get_settings(services: ApiServices = Depends(get_services)) -> Settings:
     return services.requests.current_settings()
 
 
-def is_claude_desktop_request(request: Request, settings: Settings) -> bool:
-    """True when the request was accepted on the Claude Desktop 3P listener.
+# Claude Desktop lists gateway models from its Electron main process, whose
+# default user agent names the app right before Chrome and Electron, e.g.
+# "... (KHTML, like Gecko) Claude/1.6.0 Chrome/140.0.0.0 Electron/38.1.0 ...".
+_CLAUDE_DESKTOP_USER_AGENT = re.compile(r"\bClaude/\S+ Chrome/\S+ Electron/")
 
-    The dedicated listener shares the ASGI app with the main port, so the
-    accepting socket (uvicorn's ``scope["server"]``, never the
-    client-controlled Host header) is what marks a request as desktop-served.
+
+def is_claude_desktop_request(request: Request, settings: Settings) -> bool:
+    """True when Claude Desktop sent the request or it reached the 3P listener.
+
+    Desktop's gateway may point at the main port, where its own user agent
+    identifies it. The dedicated listener shares the ASGI app with the main
+    port, so there the accepting socket (uvicorn's ``scope["server"]``, never
+    the client-controlled Host header) marks a request as desktop-served.
     """
+    if _CLAUDE_DESKTOP_USER_AGENT.search(request.headers.get("user-agent", "")):
+        return True
     if not settings.enable_claude_desktop_3p:
         return False
     server: object = request.scope.get("server")

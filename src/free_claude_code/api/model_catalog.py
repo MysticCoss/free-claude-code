@@ -92,7 +92,8 @@ class ModelResponse(BaseModel):
     )
     # Desktop gateway discovery contract: `supports_1m` (boolean wins) or
     # `max_input_tokens >= 1e6` marks the entry for Desktop's client-side
-    # `[1m]` picker synthesis. Only set on desktop-view 1M base entries;
+    # `[1m]` picker synthesis. Only set on desktop-view entries (the
+    # provider-reported context, and `supports_1m` for FCC_1M_MODELS);
     # omitted everywhere else via response_model_exclude_none.
     supports_1m: bool | None = Field(default=None, serialization_alias="supports_1m")
     max_input_tokens: int | None = Field(
@@ -195,23 +196,24 @@ def _build_claude_models_response(
     stays literal (Claude Code's discovery contract): the base readable
     entry is annotated instead, and Desktop synthesizes the ``[1m]``
     picker row itself — a suffix folded into the munged id never pairs.
+    Desktop entries also carry the provider-reported context window, so
+    Desktop offers that row for every upstream reporting 1M tokens or more.
     """
     models = list(SUPPORTED_CLAUDE_MODELS)
     for model in catalog.models:
         ref = model.provider_model_ref
         # Desktop view: annotate the base readable entry and let Desktop
         # synthesize the `[1m]` picker row itself (gateway contract).
-        in_one_m = desktop and ref in one_m_refs
+        supports_1m = True if desktop and ref in one_m_refs else None
+        max_input_tokens = model.context_window_tokens if desktop else None
         native = supports_native_messages(ref.partition("/")[0])
         if native or model.supports_reasoning is not False:
             models.append(
                 _discovered_model_response(
                     desktop_model_id(ref) if desktop else gateway_model_id(ref),
                     display_name=ref if native else model.display_name,
-                    supports_1m=True if in_one_m else None,
-                    max_input_tokens=(
-                        model.context_window_tokens if in_one_m else None
-                    ),
+                    supports_1m=supports_1m,
+                    max_input_tokens=max_input_tokens,
                 )
             )
         if native:
@@ -224,8 +226,8 @@ def _build_claude_models_response(
                 display_name=(
                     f"{model.display_name.removesuffix(' (no thinking)')} (no thinking)"
                 ),
-                supports_1m=True if in_one_m else None,
-                max_input_tokens=(model.context_window_tokens if in_one_m else None),
+                supports_1m=supports_1m,
+                max_input_tokens=max_input_tokens,
             )
         )
 

@@ -22,6 +22,22 @@ DESKTOP_NO_THINKING_PREFIX = "claude-3-fcc"
 # (``command-r`` becomes ``c-ummand-r``).
 _DESKTOP_WORD_PATTERN = re.compile(r"([/_.: ])")
 
+# Claude Desktop's gateway discovery drops every id whose lowercase form
+# matches this vendor pattern (copied from Claude Desktop's own model check).
+# Munging breaks a token only where it starts a word, so it misses one that
+# starts mid-word (the ``m2.`` in ``minimax-m2.5``); such a ref is spelled
+# out with a hyphen before every character, leaving no two of its characters
+# adjacent. Decoding never needs the pattern: only a spelled-out ref starts
+# with a hyphen.
+_DESKTOP_VENDOR_PATTERN = re.compile(
+    r"ark-code|astron|command-r|deepseek|doubao|gemini|gemma|glm|gpt|grok|hermes|hy3"
+    r"|kimi|lfm|\bling\b|llama|longcat|mimo|minimax|mistral|mixtral|moonshot|nemotron"
+    r"|openai|phi-|qianfan|qwen|tc-code|\bunic\b|yi-|stepfun|step-3|seed-|bytedance"
+    r"|hunyuan|granite|amazon\.nova|nova-|devstral|ministral|ernie|codex|arcee|trinity"
+    r"|abab|phi\d|\bk2\.|\bm2\.|jamba|arctic|solar|mercury|zamba|kat-coder|\bds-|dpsk",
+    re.ASCII,
+)
+
 _VOWELS = frozenset("aeiouAEIOU")
 _VOWEL_ROTATION = {
     "a": "e",
@@ -92,20 +108,41 @@ def munge_desktop_ref(provider_model_ref: str) -> str:
     )
 
 
+def _spell_out_desktop_ref(provider_model_ref: str) -> str:
+    """Return ``provider_model_ref`` with a hyphen before every character."""
+    return "".join(f"-{char}" for char in provider_model_ref)
+
+
 def unmunge_desktop_ref(munged_ref: str) -> str:
-    """Return the provider/model ref behind a munged Desktop id."""
-    if not munged_ref:
+    """Return the ref behind a munged or spelled-out Desktop ref.
+
+    Anything the encoder would not emit for that ref is rejected.
+    """
+    if munged_ref.startswith("-"):
+        ref = munged_ref[1::2]
+        encoded = _spell_out_desktop_ref(ref)
+    else:
+        ref = "".join(
+            _unmunge_desktop_word(part) if index % 2 == 0 else part
+            for index, part in enumerate(_DESKTOP_WORD_PATTERN.split(munged_ref))
+        )
+        encoded = munge_desktop_ref(ref)
+    if not munged_ref or encoded != munged_ref:
         raise ValueError("Invalid Desktop model ID")
-    return "".join(
-        _unmunge_desktop_word(part) if index % 2 == 0 else part
-        for index, part in enumerate(_DESKTOP_WORD_PATTERN.split(munged_ref))
-    )
+    return ref
 
 
 def desktop_model_id(provider_model_ref: str, *, no_thinking: bool = False) -> str:
-    """Return the readable Desktop-safe id for a provider/model ref."""
+    """Return the Desktop-safe id for a provider/model ref.
+
+    The readable munged form is used unless Desktop's vendor check would
+    still reject it, or it would start with the spelled-out form's hyphen.
+    """
     prefix = DESKTOP_NO_THINKING_PREFIX if no_thinking else DESKTOP_MODEL_PREFIX
-    return f"{prefix}/{munge_desktop_ref(provider_model_ref)}"
+    ref = munge_desktop_ref(provider_model_ref)
+    if ref.startswith("-") or _DESKTOP_VENDOR_PATTERN.search(ref.lower()):
+        ref = _spell_out_desktop_ref(provider_model_ref)
+    return f"{prefix}/{ref}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,10 +176,7 @@ def decode_gateway_model_id(model_name: str) -> DecodedGatewayModelId | None:
         # it before unmunging; the router's own suffix strip then sees the
         # bare ref. A `[` byte is never emitted by the munging, so this only
         # ever strips a genuine Desktop-appended suffix.
-        remainder = remainder.removesuffix("[1m]")
-        decoded = unmunge_desktop_ref(remainder)
-        if not remainder or munge_desktop_ref(decoded) != remainder:
-            raise ValueError("Invalid Desktop model ID")
+        decoded = unmunge_desktop_ref(remainder.removesuffix("[1m]"))
         provider_id, separator, provider_model = decoded.partition("/")
         if not provider_id or not separator or not provider_model:
             raise ValueError("Invalid Desktop model ID")
