@@ -2,11 +2,12 @@
 
 Kept in its own file so upstream rewrites of ``test_model_listing.py`` or
 ``test_routing.py`` cannot drop it. Covers the desktop-safe id codec
-interop with every catalog provider, the dedicated-port request detection,
-the /v1/models desktop view, the supervisor listener plan, and inbound
-routing. The readable munging scheme (hyphen + first-vowel rotation) is
+interop with every catalog provider, the dedicated-port and Desktop
+user-agent request detection, the /v1/models desktop view, the supervisor
+listener plan, and inbound routing. The readable munging scheme (hyphen +
+first-vowel rotation, spelled out where Desktop would still reject it) is
 the fork's own; this file pins its integration (second listener, port
-default view, [1m] variants).
+default view, [1m] variants and rows).
 """
 
 import re
@@ -27,6 +28,7 @@ from free_claude_code.config.settings import Settings
 from free_claude_code.core.gateway_model_ids import (
     decode_gateway_model_id,
     desktop_model_id,
+    munge_desktop_ref,
 )
 from free_claude_code.core.json_types import JsonObject
 from tests.api.support import create_test_app, provider_manager_for_app
@@ -35,6 +37,24 @@ from tests.wire_payload import object_array, response_object
 _PROVIDER_IDS = frozenset(SUPPORTED_PROVIDER_IDS)
 _DESKTOP_BASE_URL = "http://testserver:8083"
 _MAIN_BASE_URL = "http://testserver"
+
+# Claude Desktop lists models with Electron's default user agent; the
+# Windows Store build appends " MSIX".
+_DESKTOP_USER_AGENTS = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like "
+    "Gecko) Claude/1.6.0 Chrome/140.0.7339.249 Electron/38.4.0 Safari/537.36 MSIX",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, "
+    "like Gecko) Claude/1.6.0 Chrome/140.0.7339.249 Electron/38.4.0 Safari/537.36",
+)
+_OTHER_USER_AGENTS = (
+    "claude-cli/2.1.30 (external, cli)",
+    "claude-cli/2.1.30 (external, claude-desktop)",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like "
+    "Gecko) Chrome/140.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like "
+    "Gecko) Slack/4.46.99 Chrome/140.0.7339.249 Electron/38.4.0 Safari/537.36",
+    "",
+)
 
 # model_construct skips the validator that builds providers from env keys.
 _PROVIDERS = Settings.model_validate(
@@ -119,12 +139,13 @@ def test_non_desktop_ids_are_not_decoded(model_name: str) -> None:
     assert decode_gateway_model_id(model_name) is None
 
 
-def _request_from_port(port: int | None) -> Request:
+def _request_from_port(port: int | None, user_agent: str | None = None) -> Request:
+    headers = [] if user_agent is None else [(b"user-agent", user_agent.encode())]
     scope: dict[str, object] = {
         "type": "http",
         "method": "GET",
         "path": "/v1/models",
-        "headers": [],
+        "headers": headers,
     }
     if port is not None:
         scope["server"] = ("127.0.0.1", port)
@@ -166,6 +187,23 @@ def test_is_claude_desktop_request_honors_custom_desktop_port() -> None:
     assert is_claude_desktop_request(_request_from_port(9099), settings) is True
 
 
+@pytest.mark.parametrize("user_agent", _DESKTOP_USER_AGENTS)
+@pytest.mark.parametrize("desktop", [True, False])
+def test_is_claude_desktop_request_matches_desktop_user_agent_on_main_port(
+    user_agent: str, desktop: bool
+) -> None:
+    request = _request_from_port(8082, user_agent)
+
+    assert is_claude_desktop_request(request, _settings(desktop=desktop)) is True
+
+
+@pytest.mark.parametrize("user_agent", _OTHER_USER_AGENTS)
+def test_is_claude_desktop_request_ignores_other_user_agents(user_agent: str) -> None:
+    request = _request_from_port(8082, user_agent)
+
+    assert is_claude_desktop_request(request, _settings(desktop=True)) is False
+
+
 @pytest.mark.parametrize(
     ("desktop", "expected"),
     [
@@ -204,6 +242,9 @@ def _get_model_entries(
     settings: Settings,
     cache: dict[str, list[str]],
     base_url: str = _MAIN_BASE_URL,
+    *,
+    user_agent: str = "testclient",
+    view: str | None = None,
 ) -> list[JsonObject]:
     app = create_test_app(settings)
     for provider_id, model_ids in cache.items():
@@ -211,7 +252,11 @@ def _get_model_entries(
             provider_id,
             {ProviderModelInfo(model_id) for model_id in model_ids},
         )
-    response = TestClient(app, base_url=base_url).get("/v1/models")
+    response = TestClient(app, base_url=base_url).get(
+        "/v1/models",
+        params={} if view is None else {"view": view},
+        headers={"User-Agent": user_agent},
+    )
     assert response.status_code == 200
     return object_array(response_object(response)["data"])
 
@@ -220,8 +265,14 @@ def _get_model_ids(
     settings: Settings,
     cache: dict[str, list[str]],
     base_url: str = _MAIN_BASE_URL,
+    *,
+    user_agent: str = "testclient",
+    view: str | None = None,
 ) -> list[str]:
-    return [str(entry["id"]) for entry in _get_model_entries(settings, cache, base_url)]
+    entries = _get_model_entries(
+        settings, cache, base_url, user_agent=user_agent, view=view
+    )
+    return [str(entry["id"]) for entry in entries]
 
 
 # Claude Desktop 3P discovery keeps a /v1/models entry only when its id
@@ -301,6 +352,94 @@ def test_desktop_ids_encode_blacklisted_vendor_names() -> None:
         assert raw_id not in by_id, raw_id
 
 
+# Real refs whose readable munging still trips Desktop's check: a vendor
+# token that starts mid-word, or ``k2.``/``m2.`` before a separator.
+_SPELLED_OUT_REFS = (
+    "opencode_zen/minimax-m2.5",
+    "opencode_go/kimi-k2.5",
+    "open_router/meta-llama/llama-4-maverick",
+    "open_router/openai/chatgpt-4o-latest",
+    "open_router/nousresearch/deephermes-3-mistral-24b-preview",
+    "nvidia_nim/nvidia/nvidia-nemotron-nano-9b-v2",
+    "nvidia_nim/deepseek-ai/deepseek-r1-distill-qwen-32b",
+    "nvidia_nim/meta/codellama-70b",
+)
+
+
+@pytest.mark.parametrize("ref", _SPELLED_OUT_REFS)
+@pytest.mark.parametrize("no_thinking", [False, True])
+def test_desktop_ids_spell_out_refs_munging_leaves_blocked(
+    ref: str, no_thinking: bool
+) -> None:
+    model_id = desktop_model_id(ref, no_thinking=no_thinking)
+
+    assert not _desktop_name_filter_passes(f"claude-fcc/{munge_desktop_ref(ref)}")
+    assert _desktop_name_filter_passes(model_id)
+    assert model_id.split("/", 1)[1] == "".join(f"-{char}" for char in ref)
+    decoded = decode_gateway_model_id(model_id)
+    assert decoded is not None
+    assert f"{decoded.provider_id}/{decoded.provider_model}" == ref
+    assert decoded.force_reasoning_off is no_thinking
+    synthesized_1m = decode_gateway_model_id(f"{model_id}[1m]")
+    assert synthesized_1m == decoded
+
+
+def test_desktop_ids_keep_readable_munging_desktop_already_keeps() -> None:
+    assert (
+        desktop_model_id("deepseek/deepseek-chat")
+        == "claude-fcc/d-iepseek/d-iepseek-chat"
+    )
+    assert (
+        desktop_model_id("opencode_go/minimax-m2", no_thinking=True)
+        == "claude-3-fcc/o-pincode_g-u/m-onimax-m2"
+    )
+
+
+@pytest.mark.parametrize("desktop", [True, False])
+@pytest.mark.parametrize("user_agent", _DESKTOP_USER_AGENTS)
+def test_main_port_gives_claude_desktop_the_desktop_view(
+    desktop: bool, user_agent: str
+) -> None:
+    cache = {"open_router": ["qwen/qwen3.8-flash", "meta-llama/llama-4-maverick"]}
+    listener = _get_model_entries(
+        _settings(desktop=True), cache, base_url=_DESKTOP_BASE_URL
+    )
+
+    entries = _get_model_entries(
+        _settings(desktop=desktop), cache, user_agent=user_agent
+    )
+
+    assert entries == listener
+    assert all(_desktop_name_filter_passes(str(entry["id"])) for entry in entries)
+    assert desktop_model_id("open_router/meta-llama/llama-4-maverick") in {
+        str(entry["id"]) for entry in entries
+    }
+
+
+def test_explicit_view_wins_over_claude_desktop_user_agent() -> None:
+    ids = _get_model_ids(
+        _settings(desktop=True),
+        {"open_router": ["qwen/qwen3.8-flash"]},
+        user_agent=_DESKTOP_USER_AGENTS[0],
+        view="claude",
+    )
+
+    assert "anthropic/open_router/qwen/qwen3.8-flash" in ids
+    assert desktop_model_id("open_router/qwen/qwen3.8-flash") not in ids
+
+
+@pytest.mark.parametrize("user_agent", _OTHER_USER_AGENTS)
+def test_main_port_keeps_raw_ids_for_other_clients(user_agent: str) -> None:
+    ids = _get_model_ids(
+        _settings(desktop=True),
+        {"open_router": ["qwen/qwen3.8-flash"]},
+        user_agent=user_agent,
+    )
+
+    assert "anthropic/open_router/qwen/qwen3.8-flash" in ids
+    assert desktop_model_id("open_router/qwen/qwen3.8-flash") not in ids
+
+
 def test_main_port_catalog_keeps_raw_ids_without_tier_field() -> None:
     entries = _get_model_entries(
         _settings(desktop=True),
@@ -377,6 +516,76 @@ def test_desktop_listener_annotates_1m_base_entries() -> None:
     other = entries[desktop_model_id("deepseek/other-model")]
     assert "supports_1m" not in other
     assert "max_input_tokens" not in other
+
+
+def _desktop_offers_1m_row(entry: JsonObject) -> bool:
+    """Desktop's own rule: a `supports_1m` boolean wins, else 1M+ input."""
+    supports_1m = entry.get("supports_1m")
+    if isinstance(supports_1m, bool):
+        return supports_1m
+    max_input_tokens = entry.get("max_input_tokens")
+    return isinstance(max_input_tokens, int) and max_input_tokens >= 1_000_000
+
+
+@pytest.mark.parametrize("base_url", [_DESKTOP_BASE_URL, _MAIN_BASE_URL])
+def test_desktop_view_reports_provider_context_so_1m_models_get_1m_rows(
+    base_url: str,
+) -> None:
+    app = create_test_app(_settings(desktop=True, fcc_1m_models="deepseek/forced-1m"))
+    provider_manager_for_app(app).cache_model_infos(
+        "deepseek",
+        {
+            ProviderModelInfo("deepseek-chat", context_window_tokens=1_048_576),
+            ProviderModelInfo("mid-context", context_window_tokens=400_000),
+            ProviderModelInfo("forced-1m", context_window_tokens=200_000),
+            ProviderModelInfo("unknown-context"),
+        },
+    )
+    response = TestClient(app, base_url=base_url).get(
+        "/v1/models", headers={"User-Agent": _DESKTOP_USER_AGENTS[0]}
+    )
+    entries = {
+        str(entry["id"]): entry
+        for entry in object_array(response_object(response)["data"])
+    }
+
+    for no_thinking in (False, True):
+        one_m = entries[
+            desktop_model_id("deepseek/deepseek-chat", no_thinking=no_thinking)
+        ]
+        assert "supports_1m" not in one_m
+        assert one_m["max_input_tokens"] == 1_048_576
+        assert _desktop_offers_1m_row(one_m)
+
+        mid = entries[desktop_model_id("deepseek/mid-context", no_thinking=no_thinking)]
+        assert mid["max_input_tokens"] == 400_000
+        assert not _desktop_offers_1m_row(mid)
+
+        forced = entries[
+            desktop_model_id("deepseek/forced-1m", no_thinking=no_thinking)
+        ]
+        assert forced["supports_1m"] is True
+        assert _desktop_offers_1m_row(forced)
+
+        unknown = entries[
+            desktop_model_id("deepseek/unknown-context", no_thinking=no_thinking)
+        ]
+        assert "max_input_tokens" not in unknown
+        assert not _desktop_offers_1m_row(unknown)
+
+
+def test_main_port_reports_no_desktop_context_fields_to_claude_code() -> None:
+    app = create_test_app(_settings(desktop=True))
+    provider_manager_for_app(app).cache_model_infos(
+        "deepseek",
+        {ProviderModelInfo("deepseek-chat", context_window_tokens=1_048_576)},
+    )
+    response = TestClient(app, base_url=_MAIN_BASE_URL).get("/v1/models")
+    entries = object_array(response_object(response)["data"])
+
+    assert entries
+    assert all("max_input_tokens" not in entry for entry in entries)
+    assert all("supports_1m" not in entry for entry in entries)
 
 
 def test_desktop_listener_emits_no_standalone_munged_1m_ids() -> None:

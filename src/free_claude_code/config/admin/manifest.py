@@ -312,9 +312,9 @@ _NON_PROVIDER_FIELDS: tuple[ConfigFieldSpec, ...] = (
         "runtime",
         "boolean",
         description="Start a second listener on Claude Desktop Port that advertises "
-        "every model as claude-<provider>-<model> so Claude Desktop's 3P filter "
-        "(claude-* / anthropic/claude-*) accepts it, and route those ids back to "
-        "their provider. The main port is never rewritten.",
+        "every model under a Claude-style id Claude Desktop's 3P filter keeps, "
+        "and route those ids back to their provider. The main port gives that "
+        "list only to Claude Desktop itself, even with this off.",
         restart_required=True,
     ),
     ConfigFieldSpec(
