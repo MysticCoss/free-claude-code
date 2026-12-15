@@ -116,8 +116,11 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
     steps:
-      - name: Require the version policy and every end-to-end scenario
+      - name: Require the version policy
         env:
           PLAN: ${{ needs.plan.result }}
           RUN: ${{ needs.plan.outputs.run }}
@@ -125,4 +128,20 @@ jobs:
         run: |
           echo "Fork version policy: $PLAN; end-to-end needed: ${RUN:-unknown}; end-to-end: $E2E"
           test "$PLAN" = success
-          if [ "$RUN" = true ]; then test "$E2E" = success; else test "$E2E" = skipped; fi
+          if [ "$RUN" != true ]; then test "$E2E" = skipped; fi
+
+      - if: needs.plan.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+
+      # A macOS scenario that GitHub never gave a runner does not block the merge.
+      - name: Require every end-to-end scenario
+        if: needs.plan.outputs.run == 'true'
+        uses: ./.github/actions/require-jobs
+        with:
+          prefix: "e2e ("

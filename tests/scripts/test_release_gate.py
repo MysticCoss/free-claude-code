@@ -153,9 +153,18 @@ def test_the_release_gate_check_needs_the_policy_and_every_scenario() -> None:
     assert gate["name"] == "Release gate"
     assert gate["needs"] == ["plan", "e2e"]
     assert gate["if"] == "always()"
-    check = gate["steps"][-1]["run"]
+    assert gate["permissions"] == {"contents": "read", "actions": "read"}
+    policy, checkout, scenarios = gate["steps"]
+    check = policy["run"]
     assert 'test "$PLAN" = success' in check
-    assert (
-        'if [ "$RUN" = true ]; then test "$E2E" = success; '
-        'else test "$E2E" = skipped; fi'
-    ) in check
+    assert 'if [ "$RUN" != true ]; then test "$E2E" = skipped; fi' in check
+    # Every scenario is judged by scripts/ci_require_jobs.py, which does not
+    # count a macOS job GitHub never gave a runner.
+    for step in (checkout, scenarios):
+        assert step["if"] == "needs.plan.outputs.run == 'true'"
+    assert set(checkout["with"]["sparse-checkout"].split()) == {
+        ".github/actions",
+        "scripts",
+    }
+    assert scenarios["uses"] == "./.github/actions/require-jobs"
+    assert scenarios["with"] == {"prefix": "e2e ("}

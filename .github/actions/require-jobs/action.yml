@@ -1,0 +1,28 @@
+# Require every job of this workflow run whose name starts with a prefix.
+#
+# A macOS job that GitHub never gave a runner (hosted macOS arm64 capacity:
+# "The job was not acquired by Runner of type hosted") is reported as a
+# warning instead of failing the gate. A macOS job that ran and failed still
+# fails it, and so does any other job that did not succeed.
+# scripts/ci_require_jobs.py holds the rule; the caller checks out .github
+# and scripts.
+name: Require jobs
+description: Fail unless every named job succeeded or never got a macOS runner.
+inputs:
+  prefix:
+    description: Job-name prefix, e.g. "pytest (".
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PREFIX: ${{ inputs.prefix }}
+      run: |
+        set -euo pipefail
+        gh api --paginate \
+          "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
+          > "$RUNNER_TEMP/require-jobs.json"
+        python3 -I "$GITHUB_WORKSPACE/scripts/ci_require_jobs.py" "$PREFIX" \
+          < "$RUNNER_TEMP/require-jobs.json"

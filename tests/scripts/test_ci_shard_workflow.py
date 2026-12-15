@@ -235,29 +235,37 @@ def test_timing_collector_publishes_only_complete_current_attempts() -> None:
 
 
 @pytest.mark.parametrize(
-    "suite,preparation,shards",
+    "suite,preparation",
     [
-        (suite, preparation, shards)
+        (suite, preparation)
         for suite in ("pytest", "playwright")
         for preparation in ("success", "failure", "cancelled", "skipped")
-        for shards in ("success", "failure", "cancelled", "skipped")
     ],
 )
-def test_summary_only_passes_when_preparation_and_all_shards_succeed(
-    suite: str, preparation: str, shards: str
+def test_summary_requires_preparation_and_every_shard(
+    suite: str, preparation: str
 ) -> None:
     job = workflow()["jobs"][f"{suite}-summary"]
     assert job["name"] == suite
     assert set(job["needs"]) == {"prepare-shards", f"{suite}-shards"}
     assert job["if"] == "${{ always() }}"
     assert "continue-on-error" not in job
-    assert len(job["steps"]) == 1
-    step = job["steps"][0]
-    expected_env = {
-        "PREPARATION_RESULT": "${{ needs.prepare-shards.result }}",
-        "SHARDS_RESULT": "${{ needs." + suite + "-shards.result }}",
+    # Listing the run's jobs needs read access to Actions.
+    assert job["permissions"] == {"contents": "read", "actions": "read"}
+    prepared, checkout, shards = job["steps"]
+    assert prepared["env"] == {
+        "PREPARATION_RESULT": "${{ needs.prepare-shards.result }}"
     }
-    assert step["env"] == expected_env
+    assert checkout["uses"].startswith("actions/checkout@")
+    sparse = checkout["with"]["sparse-checkout"]
+    assert isinstance(sparse, str)
+    assert set(sparse.split()) == {
+        ".github/actions",
+        "scripts",
+    }
+    # Every shard is judged by scripts/ci_require_jobs.py (its own tests).
+    assert shards["uses"] == "./.github/actions/require-jobs"
+    assert shards["with"] == {"prefix": f"{suite} ("}
     bash = shutil.which("bash")
     if os.name == "nt":
         # WSL's bash.exe does not inherit arbitrary Windows environment variables.
@@ -270,17 +278,11 @@ def test_summary_only_passes_when_preparation_and_all_shards_succeed(
     if bash is None:
         pytest.skip("bash is required to execute the GitHub summary check")
     result = subprocess.run(
-        [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", step["run"]],
-        env={
-            **os.environ,
-            "PREPARATION_RESULT": preparation,
-            "SHARDS_RESULT": shards,
-        },
+        [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", prepared["run"]],
+        env={**os.environ, "PREPARATION_RESULT": preparation},
         capture_output=True,
         text=True,
         check=False,
         timeout=30,
     )
-    assert (result.returncode == 0) == (preparation == shards == "success"), (
-        result.stderr
-    )
+    assert (result.returncode == 0) == (preparation == "success"), result.stderr
