@@ -1,0 +1,281 @@
+# Fork feature registry: what this fork adds on top of upstream
+# (Alishahryar1/free-claude-code), and the tests that fail if it is lost.
+#
+# tests/contracts/test_fork_features.py enforces it on every CI run:
+#   * every `sources` path exists;
+#   * every `sentinels` entry ("path::test_name") names a test that exists;
+#   * every tests/**/test_fork_*.py file is a sentinel file of some feature.
+#
+# Upstream merges: never delete or weaken a sentinel to make a merge pass.
+# Port it to upstream's new code instead. Remove a feature (with its sentinels)
+# only when upstream now does exactly the same thing, and say so in the PR.
+# New fork feature: add an entry here in the same change, with at least one
+# sentinel that fails when the feature's code is reverted.
+
+[[feature]]
+id = "in-app-updater"
+summary = "Update from the fork's GitHub branch (FCC_UPDATE_REPO/BRANCH/AUTO/POLL_HOURS), guardians pinned to uv.lock, startup check, extras and PyTorch kept, CPU fallback, Admin Update panel and endpoints, auto-update loop."
+sources = [
+    "src/free_claude_code/application/updater.py",
+    "src/free_claude_code/application/update_guardian.sh",
+    "src/free_claude_code/application/update_guardian.ps1",
+    "src/free_claude_code/application/update_startup_check.py",
+    "src/free_claude_code/core/updates.py",
+    "src/free_claude_code/updater/check.py",
+    "src/free_claude_code/api/admin_routes.py",
+    "src/free_claude_code/runtime/application.py",
+    "scripts/update/fcc-update",
+    "scripts/update/fcc-update.cmd",
+]
+sentinels = [
+    "tests/application/test_updater.py::test_apply_schedules_guardian_when_update_available",
+    "tests/application/test_updater.py::test_check_fetches_remote_version_and_caches_it",
+    "tests/application/test_updater.py::test_apply_refuses_source_checkouts",
+    "tests/application/test_updater.py::test_posix_guardian_pins_the_check_and_the_install_to_the_lock",
+    "tests/application/test_updater.py::test_win32_guardian_falls_back_to_the_cpu_build_of_pytorch",
+    "tests/application/test_update_startup_check.py::test_startup_check_refuses_what_the_lock_leaves_out",
+    "tests/application/test_update_startup_check.py::test_startup_check_fails_when_the_server_cannot_import",
+    "tests/core/test_updates.py::test_is_newer_version_with_fork_revision",
+    "tests/core/test_updates.py::test_fork_revision_tuple",
+    "tests/api/test_admin_updates.py::test_update_status_reports_snapshot_fields",
+    "tests/api/test_admin_updates.py::test_update_apply_schedules_guardian_and_stops_after_response",
+    "tests/api/test_admin_updates.py::test_update_routes_are_loopback_only",
+    "tests/api/test_admin_updates.py::test_auto_update_loop_stops_process_after_applying",
+    "tests/api/test_admin_updates.py::test_supervisor_wires_process_stop_callback",
+    "tests/api/test_admin_settings_observability.py::test_fcc_update_poll_hours_floor_guards_tiny_intervals",
+    "tests/cli/test_update_wrapper.py::test_installed_update_runs_launcher_and_survives_replacement",
+    "tests/cli/test_update_check.py::test_update_available_authorizes_the_staged_launcher",
+    "tests/cli/test_update_full_stop.py::test_full_stop_exits_with_desktop_listener",
+    "tests/cli/test_fork_desktop_update_stop.py::test_desktop_hands_the_controllers_quit_to_the_runtime",
+    "tests/contracts/test_fork_static_contracts.py::test_version_is_a_static_fork_label",
+    "tests/contracts/test_fork_static_contracts.py::test_update_check_entry_point_is_registered",
+    "tests/contracts/test_fork_static_contracts.py::test_admin_has_the_update_section_and_fields",
+    "tests/contracts/test_fork_static_contracts.py::test_admin_assets_keep_the_update_panel_and_key_failover_text",
+]
+
+[[feature]]
+id = "fork-installers"
+summary = "install.sh / install.ps1 install from the fork's branch (FCC_UPDATE_REPO/BRANCH) and refuse FCC_INSTALL_VERSION."
+sources = ["scripts/install.sh", "scripts/install.ps1"]
+sentinels = [
+    "tests/contracts/test_fork_static_contracts.py::test_installers_install_from_the_fork",
+]
+
+[[feature]]
+id = "macos-app-refresh"
+summary = "Updates rebuild an installed macOS app (--refresh-macos-app) without touching the Desktop link."
+sources = [
+    "src/free_claude_code/cli/macos_app_refresh.py",
+    "src/free_claude_code/cli/macos_app.py",
+    "src/free_claude_code/cli/desktop_entrypoint.py",
+]
+sentinels = [
+    "tests/cli/test_fork_macos_app_refresh.py::test_a_failed_rebuild_keeps_the_app",
+    "tests/cli/test_macos_app.py::test_refresh_leaves_the_desktop_alone",
+    "tests/cli/test_desktop_assets.py::test_macos_refresh_mode_reports_failure",
+    "tests/application/test_updater.py::test_posix_guardian_repairs_an_installed_macos_app",
+]
+
+[[feature]]
+id = "release-gate"
+summary = "Fork-only CI: the Release gate (fork version policy plus real in-app updates on runners), upstream's PyPI publish and version policy kept off, macOS jobs GitHub never ran not counted."
+sources = [
+    ".github/workflows/release-gate.yml",
+    ".github/e2e/plan.py",
+    ".github/actions/require-jobs/action.yml",
+    "scripts/ci_require_jobs.py",
+]
+sentinels = [
+    "tests/scripts/test_release_gate.py::test_a_change_runs_every_update_it_can_break",
+    "tests/scripts/test_release_gate.py::test_the_release_gate_check_needs_the_policy_and_every_scenario",
+    "tests/scripts/test_ci_require_jobs.py::test_a_macos_job_github_never_ran_is_not_counted",
+    "tests/scripts/test_ci_require_jobs.py::test_nothing_actually_tested_fails",
+    "tests/contracts/test_fork_static_contracts.py::test_upstream_only_jobs_stay_off_in_the_fork",
+]
+
+[[feature]]
+id = "claude-desktop-3p"
+summary = "Claude Desktop third-party inference: separate port (ENABLE_CLAUDE_DESKTOP_3P, CLAUDE_DESKTOP_PORT), Desktop's Electron user agent recognised on the main port, readable munged model ids (d-epseek) or spelled-out ids, supports_1m and max_input_tokens rows."
+sources = [
+    "src/free_claude_code/core/gateway_model_ids.py",
+    "src/free_claude_code/api/model_catalog.py",
+    "src/free_claude_code/api/dependencies.py",
+    "src/free_claude_code/cli/commands.py",
+]
+sentinels = [
+    "tests/api/test_fork_claude_desktop_3p.py::test_desktop_ids_encode_blacklisted_vendor_names",
+    "tests/api/test_fork_claude_desktop_3p.py::test_desktop_ids_spell_out_refs_munging_leaves_blocked",
+    "tests/api/test_fork_claude_desktop_3p.py::test_desktop_catalog_entries_all_survive_desktop_discovery_filter",
+    "tests/api/test_fork_claude_desktop_3p.py::test_main_port_gives_claude_desktop_the_desktop_view",
+    "tests/api/test_fork_claude_desktop_3p.py::test_desktop_view_reports_provider_context_so_1m_models_get_1m_rows",
+    "tests/api/test_fork_claude_desktop_3p.py::test_settings_reject_same_port_when_desktop_enabled",
+    "tests/core/test_desktop_model_ids.py::test_desktop_munging_matches_documented_scheme",
+    "tests/cli/test_fork_desktop_listener.py::test_one_event_loop_serves_both_ports",
+    "tests/cli/test_fork_desktop_listener.py::test_configuration_restart_serves_the_desktop_port_again",
+]
+
+[[feature]]
+id = "1m-context-and-compaction"
+summary = "[1m] model variants (FCC_1M_MODELS) stripped before the provider sees them, and MODEL_COMPACT routing of compaction requests, both followed by retired-model migrations."
+sources = [
+    "src/free_claude_code/application/routing.py",
+    "src/free_claude_code/config/settings.py",
+    "src/free_claude_code/config/model_refs.py",
+]
+sentinels = [
+    "tests/application/test_fork_routing.py::test_compaction_requests_use_the_compaction_model",
+    "tests/application/test_fork_routing.py::test_saved_compaction_model_follows_retired_model_migrations",
+    "tests/application/test_fork_routing.py::test_retired_selections_migrate_with_the_1m_marker",
+    "tests/application/test_fork_routing.py::test_mapped_model_with_1m_marker_reaches_the_provider_bare",
+    "tests/application/test_fork_routing.py::test_1m_model_list_is_trimmed_deduplicated_and_idempotent",
+    "tests/application/test_fork_routing.py::test_compaction_model_must_be_a_provider_model_ref",
+    "tests/api/test_fork_claude_desktop_3p.py::test_router_strips_1m_suffix_from_plain_ref",
+    "tests/api/test_fork_claude_desktop_3p.py::test_main_port_keeps_literal_1m_variants",
+    "tests/contracts/test_fork_static_contracts.py::test_admin_has_the_compaction_and_1m_model_fields",
+]
+
+[[feature]]
+id = "key-failover"
+summary = "A model tries its provider's other keys in order after a rate-limit, quota, authentication or permission failure, before the next fallback model; other failures are not repeated per key."
+sources = [
+    "src/free_claude_code/application/routing.py",
+    "src/free_claude_code/application/model_fallback/runner.py",
+]
+sentinels = [
+    "tests/application/test_fork_key_failover_routing.py::test_primary_model_fails_over_to_each_other_key_in_order",
+    "tests/application/test_fork_key_failover_routing.py::test_configured_rows_keep_their_place_among_alternate_keys",
+    "tests/application/test_fork_key_failover_routing.py::test_compaction_route_fails_over_across_keys",
+    "tests/api/test_fork_key_failover_requests.py::test_spent_key_fails_over_to_the_next_key_without_fallbacks",
+    "tests/api/test_fork_key_failover_requests.py::test_request_failures_are_not_repeated_on_every_key",
+    "tests/api/test_fork_key_failover_requests.py::test_a_request_failure_on_the_last_model_reaches_the_client",
+    "tests/api/test_fork_key_failover_requests.py::test_a_request_failure_still_falls_back_to_another_configured_model",
+]
+
+[[feature]]
+id = "opencode-client-identity"
+summary = "OpenCode speaks as the official client: versioned User-Agent, x-opencode session headers and seeds, /inference gateways, free-tier names for client tools."
+sources = [
+    "src/free_claude_code/providers/opencode/user_agent.py",
+    "src/free_claude_code/providers/opencode/provider.py",
+    "src/free_claude_code/core/session_id.py",
+    "src/free_claude_code/config/provider_catalog.py",
+]
+sentinels = [
+    "tests/providers/test_opencode_user_agent.py::test_user_agent_is_versioned_product_token",
+    "tests/api/test_opencode_session_headers.py::test_upstream_always_receives_first_party_versioned_user_agent",
+    "tests/api/test_opencode_session_headers.py::test_session_header_precedence_and_absence_fall_back_to_conversation_seed",
+    "tests/api/test_opencode_session_headers.py::test_non_conforming_session_values_map_deterministically",
+    "tests/core/test_session_id.py::test_golden_values_are_stable",
+    "tests/core/test_session_id.py::test_session_identity_rides_every_official_header",
+    "tests/contracts/test_fork_static_contracts.py::test_opencode_uses_the_console_inference_gateways",
+]
+
+[[feature]]
+id = "opencode-free-tier"
+summary = "Zen free models kept and tagged, served through the Bun sidecar with the official prompt prefix, fresh session ids and minimal tools; Go never takes the free lane."
+sources = [
+    "src/free_claude_code/providers/opencode/bun_transport.py",
+    "src/free_claude_code/providers/opencode/free_tier.py",
+    "src/free_claude_code/providers/opencode/data/free_tier_prefix.txt",
+    "src/free_claude_code/providers/opencode/catalog.py",
+]
+sentinels = [
+    "tests/providers/test_opencode.py::test_catalog_tags_zero_cost_models_instead_of_dropping_them",
+    "tests/providers/test_opencode.py::test_zen_free_model_uses_bun_lane_with_official_wire_identity",
+    "tests/providers/test_opencode.py::test_zen_profile_uses_free_tier_gate_but_go_does_not",
+    "tests/providers/test_opencode.py::test_go_free_tagged_route_never_uses_the_free_lane",
+    "tests/providers/test_opencode.py::test_free_lane_replaces_stale_client_session_with_fresh_id",
+    "tests/providers/test_opencode.py::test_toolless_requests_receive_minimal_free_tier_tools",
+    "tests/providers/test_opencode_free_tier.py::test_static_prefix_matches_the_official_agent_prompt",
+]
+
+[[feature]]
+id = "opencode-reasoning"
+summary = "OpenCode Responses drop effort none; muse-spark never requests or replays encrypted reasoning."
+sources = [
+    "src/free_claude_code/core/openai_responses/provider_input.py",
+    "src/free_claude_code/providers/openai_responses/transport.py",
+]
+sentinels = [
+    "tests/providers/test_opencode.py::test_opencode_responses_omits_reasoning_effort_none",
+    "tests/providers/test_opencode.py::test_muse_spark_never_requests_encrypted_reasoning_from_any_ingress",
+    "tests/providers/test_openai_responses_transport.py::test_no_encrypted_reasoning_roundtrip_drops_include_and_replays",
+    "tests/core/openai_responses/test_provider_input.py::test_strip_encrypted_reasoning_request_drops_encrypted_replays",
+]
+
+[[feature]]
+id = "request-fixes"
+summary = "Claude Code tool_addition/tool_removal blocks become text, NUL tool-schema patterns are dropped, a 400 naming a minimum output size is retried at that size, media is stripped up front for text-only catalog models."
+sources = [
+    "src/free_claude_code/core/anthropic/models.py",
+    "src/free_claude_code/core/tool_schema_patterns.py",
+    "src/free_claude_code/providers/output_floor.py",
+    "src/free_claude_code/providers/openai_chat/media_support.py",
+    "src/free_claude_code/providers/openai_chat/transport.py",
+]
+sentinels = [
+    "tests/core/anthropic/test_models.py::test_tool_addition_blocks_become_text",
+    "tests/core/anthropic/test_models.py::test_tool_removal_blocks_become_text",
+    "tests/api/test_api.py::test_create_message_accepts_claude_code_tool_notices",
+    "tests/core/test_tool_schema_patterns.py::test_nul_patterns_are_dropped_without_touching_other_keywords",
+    "tests/providers/test_output_floor.py::test_responses_transport_raises_to_floor_and_retries",
+    "tests/providers/test_fork_openai_chat_transport.py::test_chat_transport_raises_output_to_the_floor_and_retries",
+    "tests/providers/test_fork_openai_chat_transport.py::test_text_only_catalog_model_gets_no_image_on_the_first_send",
+    "tests/providers/test_openai_chat_media_support.py::test_only_a_declared_text_only_catalog_strips_ahead",
+]
+
+[[feature]]
+id = "verbose-forensics"
+summary = "LOG_API_ERROR_TRACEBACKS: one-line API error logs, redacted request bodies and tracebacks for 500s, upstream error bodies for terminal provider failures (Responses and Chat)."
+sources = [
+    "src/free_claude_code/api/request_errors.py",
+    "src/free_claude_code/api/request_ids.py",
+    "src/free_claude_code/core/diagnostics.py",
+    "src/free_claude_code/providers/attempt_loop/loop.py",
+]
+sentinels = [
+    "tests/api/test_api_error_forensics.py::test_application_error_logs_one_line_without_message_text",
+    "tests/api/test_api_error_forensics.py::test_verbose_500_includes_traceback_and_redacted_body",
+    "tests/api/test_api_error_forensics.py::test_forensics_report_the_status_each_protocol_returns",
+    "tests/core/test_diagnostics.py::test_upstream_diagnostics_line_reports_status_body_and_redaction",
+    "tests/core/test_diagnostics.py::test_empty_body_invalid_request_adds_actionable_hint",
+    "tests/providers/test_openai_responses_transport.py::test_terminal_400_logs_upstream_body_and_request_when_verbose",
+    "tests/providers/test_fork_openai_chat_transport.py::test_verbose_terminal_failure_logs_the_upstream_error",
+    "tests/contracts/test_fork_static_contracts.py::test_providers_pass_the_verbose_forensics_flag_to_their_transport",
+]
+
+[[feature]]
+id = "no-native-telemetry"
+summary = "FastAPI's native telemetry is turned off."
+sources = ["src/free_claude_code/api/app.py"]
+sentinels = [
+    "tests/api/test_app_native_telemetry.py::test_app_turns_off_fastapi_native_telemetry",
+]
+
+[[feature]]
+id = "muse-install-hint"
+summary = "The Muse launcher's install hint points at the fork's install-muse.ps1."
+sources = ["src/free_claude_code/cli/launchers/muse.py"]
+sentinels = [
+    "tests/contracts/test_fork_static_contracts.py::test_muse_install_hint_points_at_the_fork",
+]
+
+[[feature]]
+id = "ci-flake-fixes"
+summary = "Windows CI hardening: the interrupted_workflow fixture releases in try/finally and waits 30 s; smoke cleanup retries WinError 145."
+sources = [
+    "tests/messaging/test_storage_controls.py",
+    "smoke/lib/server_runtime.py",
+]
+sentinels = [
+    "tests/contracts/test_smoke_server_isolation.py::test_smoke_cleanup_waits_for_windows_handle_release",
+]
+
+[[feature]]
+id = "fork-feature-registry"
+summary = "This registry and its guard: fork features, their sources and sentinel tests cannot disappear in an upstream merge without CI failing."
+sources = ["tests/fork_features.toml", "tests/contracts/test_fork_features.py"]
+sentinels = [
+    "tests/contracts/test_fork_features.py::test_feature_sentinel_tests_exist",
+    "tests/contracts/test_fork_features.py::test_every_fork_test_file_belongs_to_a_feature",
+]

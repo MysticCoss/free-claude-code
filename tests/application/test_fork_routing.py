@@ -153,3 +153,25 @@ def test_saved_compaction_model_follows_retired_model_migrations(
     )
 
     assert migrated.get("MODEL_COMPACT") == expected
+
+
+def test_mapped_model_with_1m_marker_reaches_the_provider_bare() -> None:
+    # The [1m] strip on the MODEL_* mapping path sits inside upstream's
+    # resolve(); the other [1m] tests cover the direct and Desktop paths.
+    route = ModelRouter(_settings(MODEL_SONNET="deepseek/deepseek-chat[1m]")).resolve(
+        "claude-sonnet-5-5"
+    )
+
+    assert route.primary.provider_model == "deepseek-chat"
+    assert route.primary.provider_model_ref == "deepseek/deepseek-chat"
+
+
+def test_1m_model_list_is_trimmed_deduplicated_and_idempotent() -> None:
+    settings = _settings(FCC_1M_MODELS=" a/b , a/b[1m],, c/d ")
+
+    assert settings.one_m_model_refs() == {"a/b", "c/d"}
+
+
+def test_compaction_model_must_be_a_provider_model_ref() -> None:
+    with pytest.raises(ValueError, match="MODEL_COMPACT"):
+        _settings(MODEL_COMPACT="no-slash")
