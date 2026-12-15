@@ -604,11 +604,13 @@ function Invoke-DownloadedPowerShellInstaller {
         [string] $Name,
         [switch] $NonInteractive,
         [switch] $ReportsFailureInLastExitCode,
+        [switch] $BypassExecutionPolicy,
         [string[]] $ScriptArguments = @()
     )
 
     # Run the script from memory, as each vendor's `irm | iex` does: no temporary
-    # file and no execution-policy bypass. The child keeps a vendor `exit` from ending ours.
+    # file and no execution-policy bypass unless the vendor script refuses to run
+    # under a Restricted policy. The child keeps a vendor `exit` from ending ours.
     # Stop before running anything if the download failed, was empty or isn't PowerShell.
     $command = "try { `$fccInstallerText = irm $(Format-Argument $Url) -ErrorAction Stop; " +
         "if ([string]::IsNullOrWhiteSpace(`$fccInstallerText)) { throw 'The downloaded $Name installer was empty.' }; " +
@@ -624,7 +626,8 @@ function Invoke-DownloadedPowerShellInstaller {
 
     if ($DryRun) {
         $prefix = if ($NonInteractive) { "CODEX_NON_INTERACTIVE=1 " } else { "" }
-        Write-Host "+ ${prefix}powershell -NoProfile -Command $(Format-Argument $command)"
+        $policyText = if ($BypassExecutionPolicy) { "-ExecutionPolicy Bypass " } else { "" }
+        Write-Host "+ ${prefix}powershell -NoProfile ${policyText}-Command $(Format-Argument $command)"
         return
     }
 
@@ -636,7 +639,8 @@ function Invoke-DownloadedPowerShellInstaller {
         if ($NonInteractive) {
             $env:CODEX_NON_INTERACTIVE = "1"
         }
-        Invoke-NativeCommand -FilePath $powerShellPath -Arguments @("-NoProfile", "-Command", $command)
+        $policyArguments = if ($BypassExecutionPolicy) { @("-ExecutionPolicy", "Bypass") } else { @() }
+        Invoke-NativeCommand -FilePath $powerShellPath -Arguments ($policyArguments + @("-NoProfile", "-Command", $command))
     }
     finally {
         if ($hadNonInteractive) {
@@ -1798,7 +1802,7 @@ function Ensure-Uv {
         }
         else {
             Write-Host "uv is not installed; the current standalone uv would be installed."
-            Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv"
+            Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv" -BypassExecutionPolicy
             Confirm-Uv
         }
         return
@@ -1818,7 +1822,7 @@ function Ensure-Uv {
         Write-Host "uv is not installed; installing the current standalone uv."
     }
 
-    Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv"
+    Invoke-DownloadedPowerShellInstaller -Url $UvInstallUrl -Name "uv" -BypassExecutionPolicy
     Prioritize-PathEntry (Get-UvInstallBinDirectory)
     Confirm-Uv
 }

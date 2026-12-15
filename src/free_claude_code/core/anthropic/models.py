@@ -190,6 +190,8 @@ class MessagesRequest(BaseModel):
     output_config: dict[str, Any] | None = None
     mcp_servers: list[dict[str, Any]] | None = None
     extra_body: dict[str, Any] | None = None
+    # Only native Anthropic passthrough can carry Claude Code's server review.
+    safeguards: list[JsonObject] | None = Field(default=None, exclude=True)
     betas: list[str] | None = Field(default=None, exclude=True)
     # Conversation identity forwarded as x-opencode-* headers by the
     # OpenCode providers so the billing dashboard correlates requests.

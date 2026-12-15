@@ -10,7 +10,7 @@ import httpx2
 import pytest
 from openai import AsyncOpenAI
 
-from free_claude_code.config.settings import Settings
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.core.json_types import JsonObject
 from free_claude_code.core.session_id import claude_to_opencode_session_id
 from free_claude_code.providers.opencode import create_opencode_provider
@@ -113,11 +113,13 @@ async def wire_client(
             catalog_client=httpx.AsyncClient(transport=httpx.MockTransport(catalog)),
         )
     app = create_test_app(
-        Settings(
-            model=f"{provider_id}/responses-selector",
-            OPENCODE_API_KEY="test_opencode_key",
-            proxy_auth_enabled=True,
-            proxy_auth_token="fcc-private-token",
+        settings_from_env(
+            {
+                "MODEL": f"{provider_id}/responses-selector",
+                "OPENCODE_API_KEY": "test_opencode_key",
+                "PROXY_AUTH_ENABLED": True,
+                "ANTHROPIC_AUTH_TOKEN": "fcc-private-token",
+            }
         ),
         providers={provider_id: provider},
     )

@@ -174,7 +174,7 @@ class OpenCodeProvider(BaseProvider):
         self._opencode_profile = profile
         self._client = create_chat_client(
             config,
-            base_url=profile.chat_profile.base_url(config.base_url).rstrip("/"),
+            base_url=config.base_url.rstrip("/"),
             provider_name=profile.provider_name,
             default_headers={"User-Agent": opencode_user_agent()},
         )
