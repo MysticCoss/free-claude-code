@@ -190,7 +190,7 @@ class OpenCodeProvider(BaseProvider):
         self._bun = (
             OpenCodeBunTransport(
                 config,
-                base_url=profile.chat_profile.base_url(config.base_url),
+                base_url=config.base_url,
             )
             if profile.free_tier_gate
             else None

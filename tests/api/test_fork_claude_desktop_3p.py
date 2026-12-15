@@ -22,6 +22,7 @@ from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.application.routing import ModelRouter
 from free_claude_code.cli.commands import desktop_listener_port
 from free_claude_code.config.admin.manifest import FIELD_BY_KEY
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.config.provider_catalog import SUPPORTED_PROVIDER_IDS
 from free_claude_code.config.reasoning import ReasoningPreference
 from free_claude_code.config.settings import Settings
@@ -57,7 +58,7 @@ _OTHER_USER_AGENTS = (
 )
 
 # model_construct skips the validator that builds providers from env keys.
-_PROVIDERS = Settings.model_validate(
+_PROVIDERS = settings_from_env(
     {
         "DEEPSEEK_API_KEY": "deepseek-key",
         "GROQ_API_KEY": "groq-key",

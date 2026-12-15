@@ -12,6 +12,7 @@ from free_claude_code.application.routing import (
     COMPACT_USER_MARKER,
     ModelRouter,
 )
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.config.model_refs import normalize_retired_model_settings
 from free_claude_code.config.reasoning import ReasoningPreference
 from free_claude_code.config.settings import Settings
@@ -24,13 +25,13 @@ REPLACEMENT = "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
 
 
 def _settings(**values: object) -> Settings:
-    return Settings.model_validate(
+    return settings_from_env(
         {
-            "model": "deepseek/deepseek-chat",
-            "model_fallbacks": "open_router/fallback-model",
-            "model_compact": "groq/compact-model[1m]",
-            "reasoning_policy": ReasoningPreference.OFF,
-            "reasoning_sonnet": ReasoningPreference.HIGH,
+            "MODEL": "deepseek/deepseek-chat",
+            "MODEL_FALLBACKS": "open_router/fallback-model",
+            "MODEL_COMPACT": "groq/compact-model[1m]",
+            "REASONING_POLICY": ReasoningPreference.OFF,
+            "REASONING_SONNET": ReasoningPreference.HIGH,
             "DEEPSEEK_API_KEY": "deepseek-key",
             "GROQ_API_KEY": "groq-key",
             "OPENROUTER_API_KEY": "open-router-key",
@@ -122,7 +123,7 @@ def test_ordinary_requests_keep_normal_routing(request_data: MessagesRequest) ->
 
 
 def test_compaction_without_a_compaction_model_keeps_normal_routing() -> None:
-    routed = ModelRouter(_settings(model_compact=None)).resolve_messages_request(
+    routed = ModelRouter(_settings(MODEL_COMPACT=None)).resolve_messages_request(
         _request([_user(_USER_PROMPT)], system=_SYSTEM_PROMPT)
     )
 
