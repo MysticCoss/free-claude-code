@@ -10,7 +10,7 @@ from free_claude_code.application.routing import (
     ModelRouter,
     ProviderModelCandidate,
 )
-from free_claude_code.config.settings import Settings
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.core.anthropic import MessagesRequest
 
 KEYS = ["key-one", "key-two", "key-three"]
@@ -27,7 +27,9 @@ def _route_keys(
 
 def test_primary_model_fails_over_to_each_other_key_in_order() -> None:
     router = ModelRouter(
-        Settings(MODEL="opencode_go/deepseek-v4.1-flash", OPENCODE_API_KEY=KEYS)
+        settings_from_env(
+            {"MODEL": "opencode_go/deepseek-v4.1-flash", "OPENCODE_API_KEY": KEYS}
+        )
     )
 
     route = router.resolve("claude-sonnet-5-5")
@@ -40,7 +42,9 @@ def test_primary_model_fails_over_to_each_other_key_in_order() -> None:
 
 
 def test_direct_model_selection_gets_the_same_key_failover() -> None:
-    router = ModelRouter(Settings(MODEL="groq/other", GROQ_API_KEY=KEYS[:2]))
+    router = ModelRouter(
+        settings_from_env({"MODEL": "groq/other", "GROQ_API_KEY": KEYS[:2]})
+    )
 
     route = router.resolve("anthropic/groq/picked-model")
 
@@ -50,7 +54,9 @@ def test_direct_model_selection_gets_the_same_key_failover() -> None:
 
 def test_single_key_provider_adds_no_alternates() -> None:
     router = ModelRouter(
-        Settings(MODEL="opencode_go/deepseek-v4.1-flash", OPENCODE_API_KEY="only")
+        settings_from_env(
+            {"MODEL": "opencode_go/deepseek-v4.1-flash", "OPENCODE_API_KEY": "only"}
+        )
     )
 
     assert router.resolve("claude-sonnet-5-5").fallbacks == ()
@@ -58,14 +64,16 @@ def test_single_key_provider_adds_no_alternates() -> None:
 
 def test_configured_rows_keep_their_place_among_alternate_keys() -> None:
     router = ModelRouter(
-        Settings(
-            MODEL="opencode_go/deepseek-v4.1-flash",
-            OPENCODE_API_KEY=KEYS[:2],
-            GROQ_API_KEY=KEYS,
-            MODEL_FALLBACKS=[
-                {"model": "groq/fallback", "api_key_number": 2},
-                {"model": "opencode_go/deepseek-v4.1-flash", "api_key_number": 2},
-            ],
+        settings_from_env(
+            {
+                "MODEL": "opencode_go/deepseek-v4.1-flash",
+                "OPENCODE_API_KEY": KEYS[:2],
+                "GROQ_API_KEY": KEYS,
+                "MODEL_FALLBACKS": [
+                    {"model": "groq/fallback", "api_key_number": 2},
+                    {"model": "opencode_go/deepseek-v4.1-flash", "api_key_number": 2},
+                ],
+            }
         )
     )
 
@@ -83,10 +91,12 @@ def test_configured_rows_keep_their_place_among_alternate_keys() -> None:
 
 def test_compaction_route_fails_over_across_keys() -> None:
     router = ModelRouter(
-        Settings(
-            MODEL="groq/main",
-            MODEL_COMPACT="groq/compact",
-            GROQ_API_KEY=KEYS[:2],
+        settings_from_env(
+            {
+                "MODEL": "groq/main",
+                "MODEL_COMPACT": "groq/compact",
+                "GROQ_API_KEY": KEYS[:2],
+            }
         )
     )
 
@@ -106,11 +116,13 @@ def test_compaction_route_fails_over_across_keys() -> None:
 
 def test_alternate_keys_come_before_the_next_fallback_model() -> None:
     router = ModelRouter(
-        Settings(
-            MODEL="opencode_go/deepseek-v4.1-flash",
-            OPENCODE_API_KEY=KEYS[:2],
-            GROQ_API_KEY="groq-key",
-            MODEL_FALLBACKS=[{"model": "groq/fallback"}],
+        settings_from_env(
+            {
+                "MODEL": "opencode_go/deepseek-v4.1-flash",
+                "OPENCODE_API_KEY": KEYS[:2],
+                "GROQ_API_KEY": "groq-key",
+                "MODEL_FALLBACKS": [{"model": "groq/fallback"}],
+            }
         )
     )
 

@@ -257,13 +257,26 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     steps:
-      - name: Require successful preparation and every shard
+      - name: Require successful preparation
         env:
           PREPARATION_RESULT: ${{ needs.prepare-shards.result }}
-          SHARDS_RESULT: ${{ needs.pytest-shards.result }}
-        run: |
-          test "$PREPARATION_RESULT" = success && test "$SHARDS_RESULT" = success
+        run: test "$PREPARATION_RESULT" = success
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+
+      # A macOS shard that GitHub never gave a runner does not block the merge.
+      - name: Require every shard
+        uses: ./.github/actions/require-jobs
+        with:
+          prefix: "pytest ("
 
   collect-test-timings:
     name: Collect test timings
@@ -314,10 +327,23 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read
     steps:
-      - name: Require successful preparation and every shard
+      - name: Require successful preparation
         env:
           PREPARATION_RESULT: ${{ needs.prepare-shards.result }}
-          SHARDS_RESULT: ${{ needs.playwright-shards.result }}
-        run: |
-          test "$PREPARATION_RESULT" = success && test "$SHARDS_RESULT" = success
+        run: test "$PREPARATION_RESULT" = success
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/actions
+            scripts
+
+      # A macOS shard that GitHub never gave a runner does not block the merge.
+      - name: Require every shard
+        uses: ./.github/actions/require-jobs
+        with:
+          prefix: "playwright ("

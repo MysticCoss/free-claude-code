@@ -17,6 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from typing_extensions import TypedDict
 
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.config.settings import Settings
 from free_claude_code.providers.admission import ProviderAdmissionController
 from free_claude_code.providers.admission_capacity import ProviderCapacityLimiter
@@ -130,11 +131,13 @@ def _post(settings: Settings, wire: str) -> httpx.Response:
 
 
 def _settings() -> Settings:
-    return Settings(
-        MODEL=MODEL,
-        GROQ_API_KEY=KEYS,
-        PROVIDER_RATE_LIMIT=1000,
-        PROVIDER_RATE_WINDOW=1,
+    return settings_from_env(
+        {
+            "MODEL": MODEL,
+            "GROQ_API_KEY": KEYS,
+            "PROVIDER_RATE_LIMIT": 1000,
+            "PROVIDER_RATE_WINDOW": 1,
+        }
     )
 
 
@@ -162,3 +165,39 @@ def test_request_failures_are_not_repeated_on_every_key(
 
     assert "fresh key worked" not in result.text
     assert tokens == [KEYS[0]]
+
+
+@pytest.mark.parametrize("wire", ["messages", "responses"])
+def test_a_request_failure_on_the_last_model_reaches_the_client(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wire: str
+) -> None:
+    # Skipped alternate keys must not turn the failure into an empty success.
+    _serve(monkeypatch, tmp_path, 400)
+
+    result = _post(_settings(), wire)
+
+    assert result.status_code == 400, result.text
+    assert "Unsupported parameter" in result.text
+
+
+def test_a_request_failure_still_falls_back_to_another_configured_model(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # Only the failed model's added alternate keys are skipped: a configured
+    # fallback row still runs (here on Key 2, which answers).
+    tokens = _serve(monkeypatch, tmp_path, 400)
+    settings = settings_from_env(
+        {
+            "MODEL": MODEL,
+            "GROQ_API_KEY": KEYS,
+            "PROVIDER_RATE_LIMIT": 1000,
+            "PROVIDER_RATE_WINDOW": 1,
+            "MODEL_FALLBACKS": [{"model": "groq/other-model", "api_key_number": 2}],
+        }
+    )
+
+    result = _post(settings, "messages")
+
+    assert result.status_code == 200, result.text
+    assert "fresh key worked" in result.text
+    assert tokens == KEYS

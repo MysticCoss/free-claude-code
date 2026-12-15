@@ -14,6 +14,7 @@ import httpx2
 import pytest
 
 from free_claude_code.cli.server_socket import ServerSockets
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.config.provider_catalog import PROVIDER_CATALOG
 from free_claude_code.config.settings import Settings
 from free_claude_code.providers.admission import (
@@ -40,11 +41,13 @@ def _admission_from_settings(settings: Settings) -> ProviderAdmissionController:
 
 def test_settings_http_timeouts_reach_provider_config() -> None:
     """Distinct Settings timeouts arrive intact on the built ProviderConfig."""
-    settings = Settings(
-        NVIDIA_NIM_API_KEY="test-key",
-        http_connect_timeout=5.0,
-        http_read_timeout=600.0,
-        http_write_timeout=15.0,
+    settings = settings_from_env(
+        {
+            "NVIDIA_NIM_API_KEY": "test-key",
+            "HTTP_CONNECT_TIMEOUT": 5.0,
+            "HTTP_READ_TIMEOUT": 600.0,
+            "HTTP_WRITE_TIMEOUT": 15.0,
+        }
     )
 
     config = build_provider_config(PROVIDER_CATALOG["nvidia_nim"], settings)
@@ -56,11 +59,13 @@ def test_settings_http_timeouts_reach_provider_config() -> None:
 
 def test_settings_http_timeouts_reach_provider_client() -> None:
     """Settings timeouts flow through ProviderConfig into the HTTP client."""
-    settings = Settings(
-        NVIDIA_NIM_API_KEY="test-key",
-        http_connect_timeout=5.0,
-        http_read_timeout=600.0,
-        http_write_timeout=15.0,
+    settings = settings_from_env(
+        {
+            "NVIDIA_NIM_API_KEY": "test-key",
+            "HTTP_CONNECT_TIMEOUT": 5.0,
+            "HTTP_READ_TIMEOUT": 600.0,
+            "HTTP_WRITE_TIMEOUT": 15.0,
+        }
     )
     config = build_provider_config(PROVIDER_CATALOG["nvidia_nim"], settings)
 
@@ -79,11 +84,13 @@ def test_settings_http_timeouts_reach_provider_client() -> None:
 @pytest.mark.asyncio
 async def test_settings_max_concurrency_limits_in_flight_provider_calls() -> None:
     """Settings(provider_max_concurrency=2) caps concurrent provider calls at 2."""
-    settings = Settings(
-        NVIDIA_NIM_API_KEY="test-key",
-        provider_rate_limit=1_000_000,
-        provider_rate_window=1,
-        provider_max_concurrency=2,
+    settings = settings_from_env(
+        {
+            "NVIDIA_NIM_API_KEY": "test-key",
+            "PROVIDER_RATE_LIMIT": 1_000_000,
+            "PROVIDER_RATE_WINDOW": 1,
+            "PROVIDER_MAX_CONCURRENCY": 2,
+        }
     )
     controller = _admission_from_settings(settings)
     release = asyncio.Event()
@@ -133,11 +140,13 @@ async def test_settings_max_concurrency_limits_in_flight_provider_calls() -> Non
 @pytest.mark.asyncio
 async def test_settings_rate_limit_holds_excess_calls_in_window() -> None:
     """Settings(provider_rate_limit=1) parks the second call for the window."""
-    settings = Settings(
-        NVIDIA_NIM_API_KEY="test-key",
-        provider_rate_limit=1,
-        provider_rate_window=60,
-        provider_max_concurrency=1_000,
+    settings = settings_from_env(
+        {
+            "NVIDIA_NIM_API_KEY": "test-key",
+            "PROVIDER_RATE_LIMIT": 1,
+            "PROVIDER_RATE_WINDOW": 60,
+            "PROVIDER_MAX_CONCURRENCY": 1_000,
+        }
     )
     controller = _admission_from_settings(settings)
 

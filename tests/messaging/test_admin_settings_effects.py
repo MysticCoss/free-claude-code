@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from free_claude_code.config.loader import settings_from_env
 from free_claude_code.config.settings import Settings
 from free_claude_code.messaging.platforms.ports import (
     InboundMessageHandler,
@@ -182,11 +183,13 @@ async def test_nim_whisper_model_selects_matching_riva_function_id(
     tmp_path: Path,
 ) -> None:
     model = "nvidia/parakeet-ctc-0.6b-es"
-    settings = Settings(
-        voice_note_enabled=True,
-        whisper_device="nvidia_nim",
-        whisper_model=model,
-        NVIDIA_NIM_API_KEY="test-nim-key",
+    settings = settings_from_env(
+        {
+            "VOICE_NOTE_ENABLED": True,
+            "WHISPER_DEVICE": "nvidia_nim",
+            "WHISPER_MODEL": model,
+            "NVIDIA_NIM_API_KEY": "test-nim-key",
+        }
     )
     expected_function_id, expected_language = _NIM_ASR_MODEL_MAP[model]
 
