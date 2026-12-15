@@ -4,7 +4,7 @@ import asyncio
 import sys
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
 
-from free_claude_code.core.failures import ExecutionFailure
+from free_claude_code.core.failures import ExecutionFailure, FailureKind
 from free_claude_code.core.request_outcomes import record_request_route
 from free_claude_code.core.stream_delivery import StreamDeliveryState
 from free_claude_code.core.stream_output import StreamOutput
@@ -15,6 +15,12 @@ from ..routing import ProviderModelCandidate
 from .decision import CandidateFailure, Fail, Fallback, Handoff, next_step
 from .traces import trace_fallback_selected, trace_fallback_started
 from .types import CandidateStreamOpener, WireApi
+
+# Failures another key of the same provider can avoid: a spent quota or rate
+# limit, a rejected key, or an account without access or credit.
+_KEY_SCOPED_FAILURES = frozenset(
+    {FailureKind.RATE_LIMIT, FailureKind.AUTHENTICATION, FailureKind.PERMISSION}
+)
 
 
 async def stream_model_candidates(
@@ -35,7 +41,18 @@ async def stream_model_candidates(
     if delivery is None:
         raise RuntimeError("Generation requires a response delivery context")
     continuation: ContinuationSeed | None = None
+    # Models that failed for a reason no other key changes.
+    key_independent: set[str] = set()
+
+    def skipped(candidate: ProviderModelCandidate) -> bool:
+        return (
+            candidate.alternate_key
+            and candidate.target.provider_model_ref in key_independent
+        )
+
     for index, candidate in enumerate(candidates):
+        if skipped(candidate):
+            continue
         if index:
             # A replacement can fail before its provider opens an attempt.
             delivery.begin_attempt()
@@ -88,6 +105,8 @@ async def stream_model_candidates(
 
         if candidate_failure is None:
             return
+        if candidate_failure.kind not in _KEY_SCOPED_FAILURES:
+            key_independent.add(target.provider_model_ref)
         step = next_step(
             CandidateFailure(
                 context=candidate_failure.stream_context,
@@ -103,7 +122,7 @@ async def stream_model_candidates(
                 else None
             ),
             seed=continuation,
-            has_next=index + 1 < len(candidates),
+            has_next=any(not skipped(c) for c in candidates[index + 1 :]),
         )
         match step:
             case Fail():

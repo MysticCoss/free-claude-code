@@ -142,6 +142,16 @@ class Settings(BaseModel):
             None,
         )
 
+    def provider_api_keys(self, provider_id: str) -> ApiKeyList | None:
+        """Return a provider's numbered key list, or None when it has none."""
+        definition = self.custom_provider(provider_id)
+        if definition is not None:
+            return definition.api_keys
+        descriptor = PROVIDER_CATALOG.get(provider_id)
+        if descriptor is not None and descriptor.credential_env:
+            return self.providers[provider_id].api_keys
+        return None
+
     @model_validator(mode="after")
     def validate_provider_references(self) -> Settings:
         ids = [item.provider_id for item in self.custom_providers]
@@ -166,13 +176,8 @@ class Settings(BaseModel):
                         f"{field.upper()}: Invalid provider in model reference"
                     )
                 if isinstance(ref, ModelFallback) and ref.api_key_number > 1:
-                    definition = self.custom_provider(provider_id)
-                    descriptor = PROVIDER_CATALOG.get(provider_id)
-                    if definition is not None:
-                        keys = definition.api_keys
-                    elif descriptor is not None and descriptor.credential_env:
-                        keys = self.providers[provider_id].api_keys
-                    else:
+                    keys = self.provider_api_keys(provider_id)
+                    if keys is None:
                         raise ValueError(
                             f"MODEL_FALLBACKS: {provider_id} has no API key list."
                         )
