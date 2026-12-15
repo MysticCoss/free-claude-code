@@ -117,10 +117,15 @@ class ProviderModelTarget:
 
 @dataclass(frozen=True, slots=True)
 class ProviderModelCandidate:
-    """One execution target with a candidate-local reasoning preference."""
+    """One execution target with a candidate-local reasoning preference.
+
+    ``alternate_key`` marks the same model on another of the provider's keys,
+    added after the configured candidate so a spent key fails over to the next.
+    """
 
     target: ProviderModelTarget
     reasoning_preference: ReasoningPreference = ReasoningPreference.INHERIT
+    alternate_key: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -254,16 +259,50 @@ class ModelRouter:
     def _fallback_targets(
         self, primary: ProviderModelTarget
     ) -> tuple[ProviderModelCandidate, ...]:
-        configured = tuple(
-            ProviderModelCandidate(
-                self._target_from_ref(entry.model, entry.api_key_number),
-                entry.reasoning,
+        configured = (
+            ProviderModelCandidate(primary),
+            *(
+                ProviderModelCandidate(
+                    self._target_from_ref(entry.model, entry.api_key_number),
+                    entry.reasoning,
+                )
+                for entry in self._settings.model_fallbacks or ()
+            ),
+        )
+        return self._with_alternate_keys(configured)[1:]
+
+    def _with_alternate_keys(
+        self, candidates: tuple[ProviderModelCandidate, ...]
+    ) -> tuple[ProviderModelCandidate, ...]:
+        """Follow each candidate with its model on the provider's other keys.
+
+        Keys are tried in list order after the configured one. A target that is
+        configured itself keeps its own row (position and effort), and any
+        target already listed keeps its first position.
+        """
+        configured = {candidate.target for candidate in candidates}
+        expanded: list[ProviderModelCandidate] = []
+        seen: set[ProviderModelTarget] = set()
+        for candidate in candidates:
+            target = candidate.target
+            keys = self._settings.provider_api_keys(target.provider_id) or ()
+            numbers = (
+                target.api_key_number,
+                *(n for n in range(1, len(keys) + 1) if n != target.api_key_number),
             )
-            for entry in self._settings.model_fallbacks or ()
-        )
-        return tuple(
-            candidate for candidate in configured if candidate.target != primary
-        )
+            for number in numbers:
+                alternate = replace(target, api_key_number=number)
+                if alternate in seen or (
+                    number != target.api_key_number and alternate in configured
+                ):
+                    continue
+                seen.add(alternate)
+                expanded.append(
+                    candidate
+                    if number == target.api_key_number
+                    else replace(candidate, target=alternate, alternate_key=True)
+                )
+        return tuple(expanded)
 
     def _validate_provider_id(self, provider_id: str) -> None:
         if provider_id not in self._settings.provider_ids:
@@ -340,7 +379,7 @@ class ModelRouter:
         return ResolvedModelRoute(
             original_model="<compact>",
             primary=target,
-            fallbacks=(),
+            fallbacks=self._with_alternate_keys((ProviderModelCandidate(target),))[1:],
             reasoning_preference=self._settings.reasoning_policy,
         )
 
