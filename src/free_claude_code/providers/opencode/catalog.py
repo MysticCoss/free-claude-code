@@ -12,7 +12,7 @@ from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.core.model_capabilities import ModelInputModality
 from free_claude_code.core.reasoning import ReasoningCapability
 from free_claude_code.providers.admission import (
-    ProviderAdmissionController,
+    ProviderAdmission,
     ProviderOperationKind,
 )
 from free_claude_code.providers.base import ProviderConfig
@@ -208,7 +208,7 @@ class OpenCodeCatalog:
         *,
         provider_key: str,
         provider_name: str,
-        admission: ProviderAdmissionController,
+        admission: ProviderAdmission,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self._provider_key = provider_key
