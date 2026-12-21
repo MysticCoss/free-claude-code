@@ -10,7 +10,7 @@ import httpx
 
 from free_claude_code.application.model_metadata import ProviderModelInfo
 from free_claude_code.core.model_capabilities import ModelInputModality
-from free_claude_code.core.reasoning import ReasoningCapability
+from free_claude_code.core.reasoning import ReasoningCapability, ReasoningEffort
 from free_claude_code.providers.admission import (
     ProviderAdmission,
     ProviderOperationKind,
@@ -51,6 +51,7 @@ class OpenCodeModelRoute:
     max_output_tokens: int | None
     supports_encrypted_reasoning: bool = True
     is_free_tier: bool = False
+    reasoning_efforts: frozenset[ReasoningEffort] = frozenset()
 
     @property
     def model_info(self) -> ProviderModelInfo:
@@ -187,6 +188,7 @@ def parse_open_code_catalog(
             # request or replay encrypted reasoning.
             supports_encrypted_reasoning="muse-spark" not in upstream_model_id,
             is_free_tier=is_free_tier,
+            reasoning_efforts=_reasoning_efforts(model.get("reasoning_options")),
         )
         routes[selector_id] = route
 
@@ -333,6 +335,31 @@ def _optional_package(
 
 def _optional_boolean(value: object) -> bool | None:
     return value if isinstance(value, bool) else None
+
+
+def _reasoning_efforts(options: object) -> frozenset[ReasoningEffort]:
+    """Return the named efforts one catalog entry declares.
+
+    Entries mix ``effort``, ``toggle`` and ``budget_tokens`` options. Only named
+    efforts matter here; ``none`` and unknown names are not FCC efforts, and
+    malformed optional metadata means no declared effort.
+    """
+    if not isinstance(options, list):
+        return frozenset()
+    known = {effort.value: effort for effort in ReasoningEffort}
+    efforts: set[ReasoningEffort] = set()
+    for option in options:
+        if not isinstance(option, Mapping) or option.get("type") != "effort":
+            continue
+        values = option.get("values")
+        if not isinstance(values, list):
+            continue
+        efforts.update(
+            known[value]
+            for value in values
+            if isinstance(value, str) and value in known
+        )
+    return frozenset(efforts)
 
 
 def _is_free_tier_model(model: Mapping[object, object]) -> bool:

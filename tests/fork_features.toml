@@ -191,12 +191,17 @@ sentinels = [
 
 [[feature]]
 id = "opencode-reasoning"
-summary = "OpenCode Responses drop effort none; muse-spark never requests or replays encrypted reasoning."
+summary = "OpenCode Chat models get the effort their catalog entry declares, rounded when undeclared; OpenCode Responses drop effort none; muse-spark never requests or replays encrypted reasoning."
 sources = [
+    "src/free_claude_code/providers/opencode/catalog.py",
+    "src/free_claude_code/providers/opencode/provider.py",
     "src/free_claude_code/core/openai_responses/provider_input.py",
     "src/free_claude_code/providers/openai_responses/transport.py",
 ]
 sentinels = [
+    "tests/providers/test_opencode.py::test_catalog_reads_declared_reasoning_efforts",
+    "tests/providers/test_opencode.py::test_opencode_chat_sends_declared_effort_from_any_ingress",
+    "tests/providers/test_opencode.py::test_opencode_chat_rounds_effort_to_the_declared_names",
     "tests/providers/test_opencode.py::test_opencode_responses_omits_reasoning_effort_none",
     "tests/providers/test_opencode.py::test_muse_spark_never_requests_encrypted_reasoning_from_any_ingress",
     "tests/providers/test_openai_responses_transport.py::test_no_encrypted_reasoning_roundtrip_drops_include_and_replays",

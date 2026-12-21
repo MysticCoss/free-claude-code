@@ -25,6 +25,7 @@ from free_claude_code.core.openai_responses import (
 )
 from free_claude_code.core.reasoning import (
     ReasoningControl,
+    ReasoningEffort,
     ReasoningPolicy,
 )
 from free_claude_code.core.session_id import conversation_seed, opencode_request_headers
@@ -34,7 +35,7 @@ from free_claude_code.providers.base import BaseProvider, ProviderConfig
 from free_claude_code.providers.history_negotiation import HistoryModeCache
 from free_claude_code.providers.http import close_provider_stream
 from free_claude_code.providers.openai_chat import (
-    NO_REASONING,
+    NamedEffortReasoning,
     OpenAIChatBehavior,
     OpenAIChatProfile,
     OpenAIChatRequestPolicy,
@@ -121,6 +122,13 @@ class OpenCodeProfile:
     free_tier_gate: bool = False
 
 
+# Chat models take ``reasoning_effort`` by name. ``_chat_reasoning`` first narrows
+# the effort to the names the routed model declares in the catalog.
+_CHAT_REASONING = NamedEffortReasoning(
+    tuple((effort, effort.value) for effort in ReasoningEffort)
+)
+
+
 def _profile(
     provider_id: str,
     provider_name: str,
@@ -143,7 +151,7 @@ def _profile(
                 provider_name=provider_name,
                 reasoning_replay=ReasoningReplayMode.REASONING_CONTENT,
             ),
-            NO_REASONING,
+            _CHAT_REASONING,
             user_agent="opencode",
         ),
     )
@@ -418,7 +426,11 @@ class OpenCodeProvider(BaseProvider):
                 )
             else:
                 selected_stream = chat.stream_messages(
-                    routed, routed_call, extra_headers=extra_headers
+                    routed,
+                    replace(
+                        routed_call, reasoning=_chat_reasoning(call.reasoning, route)
+                    ),
+                    extra_headers=extra_headers,
                 )
             async for event in selected_stream:
                 yield event
@@ -471,6 +483,7 @@ class OpenCodeProvider(BaseProvider):
         )
         routed_call = replace(call, model_info=route.model_info)
         wire_call = replace(routed_call, reasoning=_wire_reasoning(call.reasoning))
+        chat_reasoning = _chat_reasoning(call.reasoning, route)
         chat, responses = await self._transports(free_tier=free_tier)
         selected_stream: AsyncIterator[StreamOutput] | None = None
         try:
@@ -485,13 +498,17 @@ class OpenCodeProvider(BaseProvider):
                     )
                 else:
                     selected_stream = chat.stream_chat(
-                        routed, call, extra_headers=extra_headers
+                        routed,
+                        replace(call, reasoning=chat_reasoning),
+                        extra_headers=extra_headers,
                     )
             elif isinstance(routed, GeminiRequest):
                 transport = responses if responses_upstream else chat
                 selected_stream = transport.stream_gemini(
                     routed,
-                    wire_call if responses_upstream else routed_call,
+                    wire_call
+                    if responses_upstream
+                    else replace(routed_call, reasoning=chat_reasoning),
                     extra_headers=extra_headers,
                 )
             elif responses_upstream:
@@ -500,7 +517,9 @@ class OpenCodeProvider(BaseProvider):
                 )
             else:
                 selected_stream = chat.stream_responses(
-                    routed, call, extra_headers=extra_headers
+                    routed,
+                    replace(call, reasoning=chat_reasoning),
+                    extra_headers=extra_headers,
                 )
             async for event in selected_stream:
                 yield event
@@ -723,3 +742,24 @@ def _wire_reasoning(reasoning: ReasoningPolicy) -> ReasoningPolicy:
     if reasoning.control is ReasoningControl.OFF:
         return ReasoningPolicy.provider_default()
     return reasoning
+
+
+def _chat_reasoning(
+    reasoning: ReasoningPolicy, route: OpenCodeModelRoute
+) -> ReasoningPolicy:
+    """Narrow the effort to one the routed Chat model declares.
+
+    An undeclared effort rounds up to the next declared one, or down to the
+    highest when none is above it. A model that declares no effort gets none,
+    because an unknown value can answer 400.
+    """
+    if reasoning.effort is None or reasoning.effort in route.reasoning_efforts:
+        return reasoning
+    order = list(ReasoningEffort)
+    declared = sorted(route.reasoning_efforts, key=order.index)
+    requested = order.index(reasoning.effort)
+    effort = next(
+        (effort for effort in declared if order.index(effort) >= requested),
+        declared[-1] if declared else None,
+    )
+    return replace(reasoning, effort=effort)
