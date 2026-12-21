@@ -36,6 +36,7 @@ from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 from free_claude_code.core.reasoning import (
     DEFAULT_REASONING_POLICY,
     ReasoningCapability,
+    ReasoningEffort,
     ReasoningPolicy,
 )
 from free_claude_code.core.stream_output import StreamOutput
@@ -535,6 +536,37 @@ def test_catalog_flags_muse_spark_as_no_encrypted_reasoning_roundtrip() -> None:
     assert other.supports_encrypted_reasoning is True
     assert muse.model_info.supports_encrypted_reasoning is False
     assert other.model_info.supports_encrypted_reasoning is True
+
+
+@pytest.mark.parametrize(
+    "options,expected",
+    [
+        (
+            [{"type": "toggle"}, {"type": "effort", "values": ["low", "high", "max"]}],
+            {ReasoningEffort.LOW, ReasoningEffort.HIGH, ReasoningEffort.MAX},
+        ),
+        (
+            [{"type": "effort", "values": ["none", "high", "future", 7]}],
+            {ReasoningEffort.HIGH},
+        ),
+        ([{"type": "budget_tokens", "min": 1024}], set()),
+        ([{"type": "effort"}, "effort"], set()),
+        ({"type": "effort", "values": ["max"]}, set()),
+        (None, set()),
+    ],
+)
+def test_catalog_reads_declared_reasoning_efforts(
+    options: object, expected: set[ReasoningEffort]
+) -> None:
+    snapshot = parse_open_code_catalog(
+        _catalog_payload({"model": {"id": "upstream", "reasoning_options": options}}),
+        provider_key="opencode",
+        provider_name="OPENCODE_GO",
+    )
+
+    route = snapshot.route("model")
+    assert route is not None
+    assert route.reasoning_efforts == expected
 
 
 def test_catalog_defaults_missing_package_to_chat_completions() -> None:
@@ -1128,6 +1160,75 @@ async def test_opencode_responses_omits_reasoning_effort_none(ingress: str) -> N
 
     reasoning = decode_object(generation_requests[0].content).get("reasoning")
     assert reasoning is None or object_payload(reasoning).get("effort") != "none"
+
+
+async def _chat_wire_effort(
+    ingress: str, declared: list[str] | None, reasoning: ReasoningPolicy
+) -> object:
+    model: dict[str, object] = {"id": "chat-upstream", "reasoning": True}
+    if declared is not None:
+        model["reasoning_options"] = [{"type": "effort", "values": declared}]
+    provider, generation_requests, _catalog = _provider_with_wire_transports(
+        _catalog_payload({"selector": model})
+    )
+    try:
+        await _collect_ingress(provider, ingress, "selector", reasoning=reasoning)
+    finally:
+        await provider.cleanup()
+    assert generation_requests[0].url.path.endswith("/chat/completions")
+    return decode_object(generation_requests[0].content).get("reasoning_effort")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ingress", ["responses", "messages", "chat", "gemini"])
+async def test_opencode_chat_sends_declared_effort_from_any_ingress(
+    ingress: str,
+) -> None:
+    effort = await _chat_wire_effort(
+        ingress,
+        ["low", "high", "max"],
+        ReasoningPolicy.on(effort=ReasoningEffort.MAX),
+    )
+
+    assert effort == "max"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "declared,requested,expected",
+    [
+        (["low", "high", "max"], ReasoningEffort.LOW, "low"),
+        (["low", "high", "max"], ReasoningEffort.MEDIUM, "high"),
+        (["low", "high", "max"], ReasoningEffort.XHIGH, "max"),
+        (["low", "medium", "high"], ReasoningEffort.MAX, "high"),
+        (["none", "high"], ReasoningEffort.LOW, "high"),
+        ([], ReasoningEffort.MAX, None),
+        (None, ReasoningEffort.MAX, None),
+    ],
+)
+async def test_opencode_chat_rounds_effort_to_the_declared_names(
+    declared: list[str] | None, requested: ReasoningEffort, expected: str | None
+) -> None:
+    effort = await _chat_wire_effort(
+        "messages", declared, ReasoningPolicy.on(effort=requested)
+    )
+
+    assert effort == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reasoning",
+    [
+        DEFAULT_REASONING_POLICY,
+        ReasoningPolicy.off(),
+        ReasoningPolicy.on(budget_tokens=2048),
+    ],
+)
+async def test_opencode_chat_sends_no_effort_without_a_named_one(
+    reasoning: ReasoningPolicy,
+) -> None:
+    assert await _chat_wire_effort("messages", ["low", "max"], reasoning) is None
 
 
 @pytest.mark.asyncio
