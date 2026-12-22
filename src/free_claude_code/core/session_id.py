@@ -49,6 +49,7 @@ import re
 from functools import lru_cache
 
 from free_claude_code.core.anthropic.models import MessagesRequest
+from free_claude_code.core.json_types import is_wire_dict
 
 _BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 _PREFIX = "ses_"
@@ -89,7 +90,7 @@ def claude_to_opencode_session_id(claude_session_id: str | None) -> str:
         A 30-character ``ses_<12hex><14base62>`` string when the input is
         non-empty, or the empty string when the input is ``None`` or empty.
     """
-    if not claude_session_id:
+    if claude_session_id in (None, ""):
         return ""
     if len(claude_session_id) <= _MAX_CACHED_INPUT:
         return _convert_cached(claude_session_id)
@@ -99,7 +100,7 @@ def claude_to_opencode_session_id(claude_session_id: str | None) -> str:
 def _block_text(block: object) -> str:
     """Text carried by one content/system block, or "" for non-text blocks."""
     text = getattr(block, "text", None)
-    if text is None and isinstance(block, dict):
+    if text is None and is_wire_dict(block):
         text = block.get("text")
     return text if isinstance(text, str) else ""
 
@@ -119,13 +120,13 @@ def conversation_seed(request: MessagesRequest) -> str:
         parts.append(system)
     elif isinstance(system, list):
         parts.extend(_block_text(block) for block in system)
-    if request.messages:
+    if len(request.messages) > 0:
         content = request.messages[0].content
         if isinstance(content, str):
             parts.append(content)
         else:
             parts.extend(_block_text(block) for block in content)
-    return "\n".join(part for part in parts if part)
+    return "\n".join(part for part in parts if part != "")
 
 
 def opencode_request_headers(
@@ -150,17 +151,17 @@ def opencode_request_headers(
     it rides in ``x-opencode-project`` — mirroring the official client, which
     groups a conversation's requests under one project id.
     """
-    if verbatim_session and claude_session_id:
-        if _OPENCODE_SESSION_RE.match(claude_session_id):
+    if verbatim_session and claude_session_id not in (None, ""):
+        if _OPENCODE_SESSION_RE.match(claude_session_id) is not None:
             session_id = claude_session_id
         else:
             session_id = claude_to_opencode_session_id(claude_session_id)
     else:
         session_id = claude_to_opencode_session_id(claude_session_id)
-        if not session_id:
+        if session_id == "":
             session_id = claude_to_opencode_session_id(fallback_seed)
     headers = {"x-opencode-client": "desktop"}
-    if session_id:
+    if session_id != "":
         headers["x-opencode-session"] = session_id
         headers["x-opencode-session-id"] = session_id
         headers["x-session-affinity"] = session_id

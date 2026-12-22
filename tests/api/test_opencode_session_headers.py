@@ -1,9 +1,8 @@
 """Session identity across real ingress, routing, provider, and SDK boundaries."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
-from unittest.mock import patch
 
 import httpx
 import httpx2
@@ -16,13 +15,14 @@ from free_claude_code.core.session_id import claude_to_opencode_session_id
 from free_claude_code.providers.opencode import create_opencode_provider
 from free_claude_code.providers.opencode.user_agent import opencode_user_agent
 from tests.api.support import create_test_app, provider_manager_for_app
-from tests.providers.support import immediate_admission, make_provider_config
-from tests.providers.test_opencode import (
-    _catalog_payload,
-    _chat_event_stream,
-    _responses_event_stream,
-    wire_tool_names,
+from tests.factories import capture_instances
+from tests.providers.opencode_support import (
+    catalog_payload,
+    chat_event_stream,
+    responses_event_stream,
 )
+from tests.providers.support import immediate_admission, make_provider_config
+from tests.providers.test_opencode import wire_tool_names
 
 pytestmark = pytest.mark.asyncio
 
@@ -37,11 +37,11 @@ def _ua() -> str:
     return opencode_user_agent()
 
 
-def successful_response(request: httpx2.Request):
+def successful_response(request: httpx2.Request) -> httpx2.Response:
     body = (
-        _responses_event_stream("hello")
+        responses_event_stream("hello")
         if request.url.path.endswith("/responses")
-        else _chat_event_stream("hello")
+        else chat_event_stream("hello")
     )
     return httpx2.Response(
         200, headers={"content-type": "text/event-stream"}, text=body
@@ -52,15 +52,17 @@ def successful_response(request: httpx2.Request):
 async def wire_client(
     provider_id: str = "opencode_zen",
     handler: Callable[[httpx2.Request], Awaitable[httpx2.Response]] | None = None,
-):
+) -> AsyncGenerator[
+    tuple[httpx.AsyncClient, AsyncOpenAI, list[httpx2.Request], list[httpx.Request]]
+]:
     requests = []
     catalog_requests = []
 
-    async def generation(request: httpx2.Request):
+    async def generation(request: httpx2.Request) -> httpx2.Response:
         requests.append(request)
         if handler is not None:
             return await handler(request)
-        if not request.headers.get("x-opencode-session"):
+        if request.headers.get("x-opencode-session") in (None, ""):
             return httpx2.Response(
                 400,
                 json={
@@ -70,11 +72,11 @@ async def wire_client(
             )
         return successful_response(request)
 
-    def catalog(request: httpx.Request):
+    def catalog(request: httpx.Request) -> httpx.Response:
         catalog_requests.append(request)
         return httpx.Response(
             200,
-            json=_catalog_payload(
+            json=catalog_payload(
                 provider_key="opencode-go"
                 if provider_id == "opencode_go"
                 else "opencode"
@@ -100,9 +102,9 @@ async def wire_client(
             http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(generation)),
         )
 
-    with patch(
-        "free_claude_code.providers.openai_chat.client.AsyncOpenAI", side_effect=sdk
-    ):
+    with capture_instances(
+        "free_claude_code.providers.openai_chat.client.AsyncOpenAI", sdk
+    ) as clients:
         provider = create_opencode_provider(
             make_provider_config(
                 api_key="test_opencode_key",
@@ -112,6 +114,7 @@ async def wire_client(
             admission=immediate_admission(provider_name=provider_id),
             catalog_client=httpx.AsyncClient(transport=httpx.MockTransport(catalog)),
         )
+    (sdk_client,) = clients
     app = create_test_app(
         settings_from_env(
             {
@@ -129,7 +132,7 @@ async def wire_client(
             base_url="http://fcc.test",
             headers={"Authorization": "Bearer fcc-private-token"},
         ) as client:
-            yield client, provider, requests, catalog_requests
+            yield client, sdk_client, requests, catalog_requests
     finally:
         await provider_manager_for_app(app).close()
 
@@ -142,7 +145,7 @@ def endpoint(ingress: str, provider_id: str, selector: str) -> str:
     return f"/v1/{ingress}"
 
 
-def payload(ingress: str, provider_id: str, selector: str):
+def payload(ingress: str, provider_id: str, selector: str) -> JsonObject:
     if ingress == "gemini":
         contents: JsonObject = {"role": "user", "parts": [{"text": "hello"}]}
         gemini: JsonObject = {"contents": [contents]}
@@ -173,7 +176,7 @@ async def test_upstream_always_receives_first_party_versioned_user_agent(
 ) -> None:
     assert opencode_user_agent() == "opencode/latest/2.4.6/desktop"
 
-    async def upstream(request: httpx2.Request):
+    async def upstream(request: httpx2.Request) -> httpx2.Response:
         if request.headers.get_list("user-agent") != [_ua()]:
             return httpx2.Response(
                 403,
@@ -186,7 +189,7 @@ async def test_upstream_always_receives_first_party_versioned_user_agent(
 
     async with wire_client(provider_id, upstream) as (
         client,
-        provider,
+        sdk_client,
         requests,
         catalogs,
     ):
@@ -201,11 +204,11 @@ async def test_upstream_always_receives_first_party_versioned_user_agent(
         assert requests[-1].headers["x-opencode-session-id"] == NATIVE_SESSION
         assert requests[-1].headers["x-session-affinity"] == NATIVE_SESSION
         assert requests[-1].headers["X-Session-Id"] == NATIVE_SESSION
-        assert requests[-1].headers["x-opencode-project"]
+        assert requests[-1].headers["x-opencode-project"] != ""
         # The current official client no longer sends x-opencode-request.
         assert "x-opencode-request" not in requests[-1].headers
         assert requests[-1].headers["authorization"] == "Bearer test_opencode_key"
-        assert provider._client.default_headers["User-Agent"] == _ua()
+        assert sdk_client.default_headers["User-Agent"] == _ua()
         assert all(
             request.headers.get_list("user-agent") == [_ua()] for request in catalogs
         )
@@ -217,7 +220,7 @@ async def test_upstream_always_receives_first_party_versioned_user_agent(
 async def test_unusable_client_user_agent_still_sends_first_party_value(
     provider_id: str, selector: str, user_agent: bytes | None
 ) -> None:
-    async with wire_client(provider_id) as (client, provider, requests, _catalogs):
+    async with wire_client(provider_id) as (client, sdk_client, requests, _catalogs):
         request = payload("responses", provider_id, selector)
         previous = await client.post(
             "/v1/responses",
@@ -242,7 +245,7 @@ async def test_unusable_client_user_agent_still_sends_first_party_value(
         assert requests[-1].headers["x-opencode-session"] == (
             claude_to_opencode_session_id("current")
         )
-        assert provider._client.default_headers["User-Agent"] == _ua()
+        assert sdk_client.default_headers["User-Agent"] == _ua()
 
 
 @pytest.mark.parametrize("provider_id", ["opencode_zen", "opencode_go"])
@@ -251,10 +254,10 @@ async def test_unusable_client_user_agent_still_sends_first_party_value(
 async def test_existing_session_id_reaches_opencode_without_forwarding_other_headers(
     provider_id: str, selector: str, ingress: str
 ) -> None:
-    async with wire_client(provider_id) as (client, provider, requests, catalogs):
+    async with wire_client(provider_id) as (client, sdk_client, requests, catalogs):
         defaults = {
             name: value
-            for name, value in provider._client.default_headers.items()
+            for name, value in sdk_client.default_headers.items()
             if isinstance(value, str)
         }
         for name in (
@@ -289,7 +292,7 @@ async def test_existing_session_id_reaches_opencode_without_forwarding_other_hea
                 assert "x-fcc-launch-id" not in upstream.headers
         assert {
             name: value
-            for name, value in provider._client.default_headers.items()
+            for name, value in sdk_client.default_headers.items()
             if isinstance(value, str)
         } == defaults
         assert all("x-opencode-session" not in request.headers for request in catalogs)
@@ -299,7 +302,7 @@ async def test_existing_session_id_reaches_opencode_without_forwarding_other_hea
 async def test_session_header_precedence_and_absence_fall_back_to_conversation_seed(
     selector: str,
 ) -> None:
-    async with wire_client() as (client, _provider, requests, _catalogs):
+    async with wire_client() as (client, _, requests, _catalogs):
         request = payload("responses", "opencode_zen", selector)
         response = await client.post(
             "/v1/responses",
@@ -454,7 +457,7 @@ async def test_non_conforming_session_values_map_deterministically(
 async def test_launch_fallback_is_stable_until_a_native_conversation_id_is_available(
     selector: str, ingress: str
 ) -> None:
-    async with wire_client() as (client, _provider, requests, _catalogs):
+    async with wire_client() as (client, _, requests, _catalogs):
         for launch_id, native_id in (
             ("launch-a", ""),
             ("launch-a", ""),
@@ -467,7 +470,7 @@ async def test_launch_fallback_is_stable_until_a_native_conversation_id_is_avail
                 headers={"x-fcc-launch-id": launch_id, "session-id": native_id},
             )
             assert response.status_code == 200, response.text
-            expected_source = native_id or launch_id
+            expected_source = native_id if native_id != "" else launch_id
             assert requests[-1].headers["x-opencode-session"] == (
                 claude_to_opencode_session_id(expected_source)
             )
@@ -495,7 +498,7 @@ async def test_concurrent_conversations_keep_their_session_ids_during_retry(
     attempts = []
     user_agents = []
 
-    async def upstream(request: httpx2.Request):
+    async def upstream(request: httpx2.Request) -> httpx2.Response:
         session = request.headers.get("x-opencode-session")
         attempts.append(session)
         user_agents.append(request.headers.get_list("user-agent"))
@@ -509,7 +512,7 @@ async def test_concurrent_conversations_keep_their_session_ids_during_retry(
 
     async with wire_client(handler=upstream) as (
         client,
-        provider,
+        sdk_client,
         requests,
         _catalogs,
     ):
@@ -539,7 +542,7 @@ async def test_concurrent_conversations_keep_their_session_ids_during_retry(
                 result = await first
                 assert result.status_code == 200, result.text
             finally:
-                first.cancel()
+                _ = first.cancel()
                 await asyncio.gather(first, return_exceptions=True)
         assert attempts == [CONVERSATION_A, CONVERSATION_B, CONVERSATION_A]
         assert len(requests) == 3
@@ -556,4 +559,4 @@ async def test_concurrent_conversations_keep_their_session_ids_during_retry(
         assert response.status_code == 200, response.text
         assert requests[-1].headers.get_list("user-agent") == [_ua()]
         assert requests[-1].headers["x-opencode-session"] == CONVERSATION_C
-        assert provider._client.default_headers["User-Agent"] == _ua()
+        assert sdk_client.default_headers["User-Agent"] == _ua()

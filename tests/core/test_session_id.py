@@ -31,7 +31,7 @@ def test_golden_values_are_stable() -> None:
 def test_output_matches_opencode_identifier_shape() -> None:
     for source in ("sess_abc-123", "conversation-a", "x" * 500):
         converted = claude_to_opencode_session_id(source)
-        assert _OPENCODE_SESSION_RE.match(converted), converted
+        assert _OPENCODE_SESSION_RE.match(converted) is not None, converted
         assert len(converted) == 30
 
 
@@ -52,7 +52,7 @@ def test_verbatim_maps_non_conforming_values() -> None:
     for source in ("native-session", "conversation-a", "explicit-session", "SES_"):
         headers = opencode_request_headers(source, verbatim_session=True)
         assert headers["x-opencode-session"] == claude_to_opencode_session_id(source)
-        assert _OPENCODE_SESSION_RE.match(headers["x-opencode-session"])
+        assert _OPENCODE_SESSION_RE.match(headers["x-opencode-session"]) is not None
 
 
 def test_non_verbatim_always_maps() -> None:
@@ -76,7 +76,7 @@ def test_session_identity_rides_every_official_header() -> None:
     assert headers["x-opencode-session-id"] == VALID_SESSION
     assert headers["x-session-affinity"] == VALID_SESSION
     assert headers["X-Session-Id"] == VALID_SESSION
-    assert _PROJECT_RE.fullmatch(headers["x-opencode-project"])
+    assert _PROJECT_RE.fullmatch(headers["x-opencode-project"]) is not None
     # The current official client dropped this header; FCC must not send it.
     assert "x-opencode-request" not in headers
 

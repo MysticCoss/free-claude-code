@@ -1,3 +1,4 @@
+import importlib
 import os
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ def _pins_of_this_environment(tmp_path: Path, *, leaving_out: str = "") -> Path:
             "    # via free-claude-code",
         ]
     pins = tmp_path / "constraints.txt"
-    pins.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _ = pins.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return pins
 
 
@@ -38,7 +39,7 @@ def test_startup_check_imports_the_server_without_starting_it(tmp_path: Path) ->
     """
 
     check = tmp_path / "update_startup_check.py"
-    shutil.copyfile(update_startup_check.__file__, check)
+    _ = shutil.copyfile(update_startup_check.__file__, check)
     pins = _pins_of_this_environment(tmp_path)
     home = tmp_path / "home"
     places = {
@@ -96,10 +97,11 @@ def test_startup_check_counts_only_its_own_environment(
     pins = _pins_of_this_environment(tmp_path)
     stray = tmp_path / "elsewhere" / "stray_package-1.0.dist-info"
     stray.mkdir(parents=True)
-    (stray / "METADATA").write_text(
+    _ = (stray / "METADATA").write_text(
         "Metadata-Version: 2.1\nName: stray-package\nVersion: 1.0\n", encoding="utf-8"
     )
-    monkeypatch.syspath_prepend(str(stray.parent))
+    monkeypatch.setattr(sys, "path", [str(stray.parent), *sys.path])
+    importlib.invalidate_caches()
 
     assert update_startup_check.main([str(pins)]) == 0
 
@@ -139,16 +141,17 @@ def test_startup_check_fails_when_the_server_cannot_import(
 ) -> None:
     """Only the module itself may be gone, never something that it needs."""
 
-    (tmp_path / "server_that_needs_more.py").write_text(
+    _ = (tmp_path / "server_that_needs_more.py").write_text(
         f"{imports}\n", encoding="utf-8"
     )
-    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.setattr(sys, "path", [str(tmp_path), *sys.path])
+    importlib.invalidate_caches()
     monkeypatch.setattr(
         update_startup_check, "SERVER_MODULES", ("server_that_needs_more",)
     )
 
     with pytest.raises(ModuleNotFoundError):
-        update_startup_check.main()
+        _ = update_startup_check.main()
 
 
 def test_startup_check_fails_without_the_package(
@@ -159,4 +162,4 @@ def test_startup_check_fails_without_the_package(
     )
 
     with pytest.raises(PackageNotFoundError):
-        update_startup_check.main()
+        _ = update_startup_check.main()

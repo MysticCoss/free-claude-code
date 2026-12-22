@@ -30,6 +30,7 @@ from free_claude_code.core.reasoning import (
 )
 from free_claude_code.core.session_id import conversation_seed, opencode_request_headers
 from free_claude_code.core.stream_output import StreamOutput
+from free_claude_code.core.text import text_or
 from free_claude_code.providers.admission import ProviderAdmission
 from free_claude_code.providers.base import BaseProvider, ProviderConfig
 from free_claude_code.providers.history_negotiation import HistoryModeCache
@@ -285,7 +286,7 @@ class OpenCodeProvider(BaseProvider):
                 errors.append(exc)
         if len(errors) == 1:
             raise errors[0]
-        if errors:
+        if len(errors) > 0:
             raise ExceptionGroup("OpenCode provider cleanup failed", errors)
 
     async def list_model_infos(self) -> frozenset[ProviderModelInfo]:
@@ -313,7 +314,7 @@ class OpenCodeProvider(BaseProvider):
         headers = {name.lower(): value for name, value in request_headers.items()}
         for name in self._SESSION_HEADER_NAMES:
             candidate = headers.get(name)
-            if candidate and candidate.strip():
+            if candidate not in (None, "") and candidate.strip() != "":
                 return candidate.strip()
         return None
 
@@ -327,7 +328,11 @@ class OpenCodeProvider(BaseProvider):
         if candidate is not None:
             return candidate
         if isinstance(request, MessagesRequest):
-            return request.fcc_session_id or _fallback_seed(request)
+            return (
+                request.fcc_session_id
+                if request.fcc_session_id not in (None, "")
+                else _fallback_seed(request)
+            )
         if request is not None:
             return _fallback_seed(request)
         return None
@@ -366,7 +371,7 @@ class OpenCodeProvider(BaseProvider):
         seed = self._identity_seed(request_headers, request)
         if free_tier:
             upstream_headers = free_tier_request_headers(
-                seed or request_id or "",
+                text_or(seed, text_or(request_id, "")),
             )
             upstream_headers["User-Agent"] = opencode_user_agent()
             return upstream_headers
@@ -380,7 +385,7 @@ class OpenCodeProvider(BaseProvider):
             return upstream_headers
         session_id: str | None = None
         if isinstance(request, MessagesRequest):
-            session_id = request.fcc_session_id or None
+            session_id = text_or(request.fcc_session_id, None)
         fallback_seed: str | None = None
         if session_id is None and request is not None:
             fallback_seed = _fallback_seed(request)
@@ -605,7 +610,7 @@ def _fallback_seed(request: _OpenCodeRequest) -> str:
     return (
         json.dumps(request.input, sort_keys=True, default=str)
         + "\n"
-        + (request.instructions or "")
+        + text_or(request.instructions, "")
     )
 
 
@@ -635,11 +640,11 @@ def _missing_minimal_tools(
 
 
 def _ensure_messages_tools(request: MessagesRequest) -> MessagesRequest:
-    existing_names = {tool.name for tool in request.tools or ()}
-    missing = _missing_minimal_tools(existing_names, empty=not request.tools)
-    if not missing:
+    tools = list(request.tools) if request.tools is not None else []
+    existing_names = {tool.name for tool in tools}
+    missing = _missing_minimal_tools(existing_names, empty=len(tools) == 0)
+    if len(missing) == 0:
         return request
-    tools = list(request.tools or ())
     tools.extend(
         Tool(name=name, description=description, input_schema=schema)
         for name, description, schema in missing
@@ -658,8 +663,9 @@ def _ensure_openai_tools(
 
 
 def _ensure_responses_tools(request: OpenAIResponsesRequest) -> OpenAIResponsesRequest:
+    tools: list[JsonObject] = list(request.tools) if request.tools is not None else []
     existing_names: set[str] = set()
-    for tool in request.tools or ():
+    for tool in tools:
         name = tool.get("name")
         if not isinstance(name, str):
             function = tool.get("function")
@@ -667,10 +673,9 @@ def _ensure_responses_tools(request: OpenAIResponsesRequest) -> OpenAIResponsesR
                 name = function.get("name")
         if isinstance(name, str):
             existing_names.add(name)
-    missing = _missing_minimal_tools(existing_names, empty=not request.tools)
-    if not missing:
+    missing = _missing_minimal_tools(existing_names, empty=len(tools) == 0)
+    if len(missing) == 0:
         return request
-    tools: list[JsonObject] = list(request.tools or ())
     tools.extend(
         {
             "type": "function",
@@ -684,16 +689,16 @@ def _ensure_responses_tools(request: OpenAIResponsesRequest) -> OpenAIResponsesR
 
 
 def _ensure_chat_tools(request: ChatRequest) -> ChatRequest:
+    tools: list[JsonObject] = list(request.tools) if request.tools is not None else []
     existing_names: set[str] = set()
-    for tool in request.tools or ():
+    for tool in tools:
         declaration = tool.get(str(tool.get("type")))
         name = declaration.get("name") if isinstance(declaration, Mapping) else None
         if isinstance(name, str):
             existing_names.add(name)
-    missing = _missing_minimal_tools(existing_names, empty=not request.tools)
-    if not missing:
+    missing = _missing_minimal_tools(existing_names, empty=len(tools) == 0)
+    if len(missing) == 0:
         return request
-    tools: list[JsonObject] = list(request.tools or ())
     for name, description, schema in missing:
         function: JsonObject = {
             "name": name,
@@ -710,8 +715,8 @@ def _ensure_gemini_tools(request: GeminiRequest) -> GeminiRequest:
         for tool in request.tools
         for declaration in tool.function_declarations
     }
-    missing = _missing_minimal_tools(existing_names, empty=not existing_names)
-    if not missing:
+    missing = _missing_minimal_tools(existing_names, empty=len(existing_names) == 0)
+    if len(missing) == 0:
         return request
     declared = GeminiTool.model_validate(
         {
@@ -760,6 +765,6 @@ def _chat_reasoning(
     requested = order.index(reasoning.effort)
     effort = next(
         (effort for effort in declared if order.index(effort) >= requested),
-        declared[-1] if declared else None,
+        declared[-1] if len(declared) > 0 else None,
     )
     return replace(reasoning, effort=effort)

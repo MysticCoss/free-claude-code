@@ -1,6 +1,5 @@
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tomllib
@@ -11,6 +10,7 @@ import pytest
 from pydantic import TypeAdapter
 
 from scripts.ci_shards import matrix
+from tests.bash import find_bash
 from tests.workflow_payload import Workflow, read_action, read_workflow
 
 CI_SETUP = Path(".github/actions/ci-environment/action.yml")
@@ -44,23 +44,6 @@ def _project_settings() -> _ProjectSettings:
     return TypeAdapter(_ProjectSettings).validate_python(data, strict=True)
 
 
-def _git_bash() -> str | None:
-    """Locate Git for Windows' bash from wherever ``git`` resolves.
-
-    ``git`` may resolve to ``<Git>\\cmd\\git.exe`` or
-    ``<Git>\\mingw64\\bin\\git.exe``, so search its ancestors for the install
-    root that holds ``bin\\bash.exe``.
-    """
-    git = shutil.which("git")
-    if git is None:
-        return None
-    for root in Path(git).resolve().parents:
-        candidate = root / "bin" / "bash.exe"
-        if candidate.is_file():
-            return str(candidate)
-    return None
-
-
 @pytest.mark.parametrize(
     "requirement, uv_requirement, python_version, uv_version",
     [
@@ -80,12 +63,12 @@ def test_ci_python_identity_parses_toml(
 ) -> None:
     setup = read_action(CI_SETUP)
     step = next(step for step in setup["runs"]["steps"] if step.get("id") == "identity")
-    (tmp_path / "pyproject.toml").write_text(
+    _ = (tmp_path / "pyproject.toml").write_text(
         f"[project]\nrequires-python = {requirement}\n"
         f"[tool.uv]\nrequired-version = {uv_requirement}\n",
         encoding="utf-8",
     )
-    bash = _git_bash() if sys.platform == "win32" else shutil.which("bash")
+    bash = find_bash()
     assert bash is not None
     env = {
         **os.environ,
@@ -97,6 +80,7 @@ def test_ci_python_identity_parses_toml(
         "GITHUB_ENV": "github-env",
         "GITHUB_OUTPUT": "github-output",
     }
+    assert "run" in step
     result = subprocess.run(
         [bash, "-c", step["run"]],
         cwd=tmp_path,
@@ -126,6 +110,7 @@ def test_python_lock_matches_package_requirement() -> None:
 
 
 def _shard_counts(workflow: Workflow, suite: str) -> dict[str, int]:
+    assert "env" in workflow
     return {
         os_name: int(workflow["env"][f"CI_{suite.upper()}_{os_name.upper()}_SHARDS"])
         for os_name in REQUIRED_TEST_RUNNERS
@@ -137,6 +122,7 @@ def _assert_required_test_matrix(
 ) -> None:
     job = workflow["jobs"][f"{suite}-shards"]
     assert job["runs-on"] == "${{ matrix.runner }}"
+    assert "strategy" in job
     assert job["strategy"]["matrix"] == (
         "${{ fromJSON(needs.prepare-shards.outputs." + suite + "_matrix) }}"
     )
@@ -168,8 +154,11 @@ def test_required_test_matrix_rejects_missing_platform(
 
 def test_ci_uses_project_uv_minimum() -> None:
     pyproject = _project_settings()
-    assert re.fullmatch(
-        r">=[0-9]+\.[0-9]+\.[0-9]+", pyproject["tool"]["uv"]["required-version"]
+    assert (
+        re.fullmatch(
+            r">=[0-9]+\.[0-9]+\.[0-9]+", pyproject["tool"]["uv"]["required-version"]
+        )
+        is not None
     )
     for workflow_path in UV_WORKFLOWS:
         workflow = workflow_path.read_text(encoding="utf-8")
@@ -182,6 +171,7 @@ def test_ci_uses_project_uv_minimum() -> None:
     uv_setup = next(
         step for step in setup["runs"]["steps"] if step.get("name") == "Install uv"
     )
+    assert "with" in uv_setup
     assert uv_setup["with"]["version"] == "${{ steps.identity.outputs.uv-version }}"
 
 
@@ -227,13 +217,14 @@ def test_shared_setup_installs_dependencies_for_jobs_running_project_code() -> N
         for step in setup["runs"]["steps"]
         if step.get("name") == "Install dependencies"
     )
-    assert sync["run"] == "uv sync --locked --group dev"
-    assert sync["if"] == "inputs.sync-dependencies == 'true'"
+    assert sync.get("run") == "uv sync --locked --group dev"
+    assert sync.get("if") == "inputs.sync-dependencies == 'true'"
     for path in UV_WORKFLOWS:
         jobs = read_workflow(path)["jobs"]
         for job in jobs.values():
             for step in job["steps"]:
                 if step.get("uses") == "./.github/actions/ci-environment":
+                    assert "with" in step
                     assert step["with"].get("sync-dependencies", "true") == (
                         "false" if path.name == "post-merge.yml" else "true"
                     )

@@ -44,12 +44,12 @@ def _logged_blob(log_error: MagicMock) -> str:
     return "\n".join(lines)
 
 
-def test_application_error_logs_one_line_without_message_text():
+def test_application_error_logs_one_line_without_message_text() -> None:
     app = create_test_app(_settings(log_api_error_tracebacks=False))
     secret = "application-secret-detail-marker"
 
     @app.get("/raise_application_forensics")
-    async def _raise_application_forensics():
+    async def _raise_application_forensics() -> None:
         raise InvalidRequestError(secret)
 
     with patch("free_claude_code.api.request_errors.logger.error") as log_error:
@@ -63,11 +63,11 @@ def test_application_error_logs_one_line_without_message_text():
     assert "request_id=req_" in blob
 
 
-def test_quiet_500_logs_one_line_without_body_or_traceback():
+def test_quiet_500_logs_one_line_without_body_or_traceback() -> None:
     app = create_test_app(_settings(log_api_error_tracebacks=False))
 
     @app.post("/raise_quiet")
-    async def _raise_quiet():
+    async def _raise_quiet() -> None:
         raise RuntimeError("quiet-boom-marker")
 
     with patch("free_claude_code.api.request_errors.logger.error") as log_error:
@@ -84,12 +84,12 @@ def test_quiet_500_logs_one_line_without_body_or_traceback():
     assert "Traceback" not in blob
 
 
-def test_verbose_500_includes_traceback_and_redacted_body():
+def test_verbose_500_includes_traceback_and_redacted_body() -> None:
     app = create_test_app(_settings(log_api_error_tracebacks=True))
     raw_secret = "sk-ant-verboseforensics12345678"
 
     @app.post("/raise_verbose")
-    async def _raise_verbose(request: Request):
+    async def _raise_verbose(request: Request) -> None:
         # Real endpoints parse the body before failing; reading it here lets
         # the correlation middleware observe the bytes for forensics.
         await request.body()
@@ -110,11 +110,11 @@ def test_verbose_500_includes_traceback_and_redacted_body():
     assert "<redacted>" in blob
 
 
-def test_verbose_500_truncates_huge_body():
+def test_verbose_500_truncates_huge_body() -> None:
     app = create_test_app(_settings(log_api_error_tracebacks=True))
 
     @app.post("/raise_huge")
-    async def _raise_huge(request: Request):
+    async def _raise_huge(request: Request) -> None:
         await request.body()
         raise RuntimeError("huge-boom-marker")
 
@@ -127,11 +127,11 @@ def test_verbose_500_truncates_huge_body():
     assert "truncated after" in _logged_blob(log_error)
 
 
-def test_verbose_500_includes_upstream_detail():
+def test_verbose_500_includes_upstream_detail() -> None:
     app = create_test_app(_settings(log_api_error_tracebacks=True))
 
     @app.get("/raise_upstream")
-    async def _raise_upstream():
+    async def _raise_upstream() -> None:
         exc = _UpstreamLikeError("provider blew up")
         attach_upstream_error_body(exc, '{"error": "upstream-marker"}')
         raise exc
@@ -200,7 +200,7 @@ def test_chat_authentication_error_keeps_its_protocol_and_logs_one_line() -> Non
     assert "HTTP error status=401" in _logged_blob(log_error)
 
 
-def test_http_error_logs_one_line_and_preserves_response_shape():
+def test_http_error_logs_one_line_and_preserves_response_shape() -> None:
     app = create_test_app(_settings(log_api_error_tracebacks=False))
 
     with patch("free_claude_code.api.request_errors.logger.error") as log_error:

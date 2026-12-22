@@ -8,6 +8,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from free_claude_code.core.diagnostics import ERROR_DETAIL_DISPLAY_CAP_BYTES
+from free_claude_code.core.json_types import is_wire_dict
 from free_claude_code.core.trace import (
     extract_claude_session_id_from_headers,
 )
@@ -86,7 +87,7 @@ def set_request_id(request: Request, request_id: str) -> None:
 def get_request_id(request: Request) -> str:
     """Return the ingress correlation identifier, creating a fallback if needed."""
     request_id = getattr(request.state, _REQUEST_ID_STATE_ATTRIBUTE, None)
-    if isinstance(request_id, str) and request_id:
+    if isinstance(request_id, str) and request_id != "":
         return request_id
     request_id = new_request_id()
     set_request_id(request, request_id)
@@ -122,7 +123,7 @@ def _receive_with_body_snapshot(scope: Scope, receive: Receive) -> Receive:
             chunk: object = message.get("body", b"")
             if isinstance(chunk, bytearray):
                 chunk = bytes(chunk)
-            if isinstance(chunk, bytes) and chunk and len(buffer) < cap:
+            if isinstance(chunk, bytes) and len(chunk) > 0 and len(buffer) < cap:
                 remaining = cap - len(buffer)
                 buffer.extend(chunk[:remaining])
                 if len(chunk) > remaining:
@@ -137,11 +138,11 @@ def _receive_with_body_snapshot(scope: Scope, receive: Receive) -> Receive:
 
 def get_request_body_snapshot(request: Request) -> tuple[bytes, bool, bool] | None:
     """Return (body, truncated, complete) observed by the correlation middleware."""
-    snapshot = request.scope.get(_BODY_SNAPSHOT_ATTRIBUTE)
-    if not isinstance(snapshot, dict):
+    snapshot: object = request.scope.get(_BODY_SNAPSHOT_ATTRIBUTE)
+    if not is_wire_dict(snapshot):
         return None
     body = snapshot.get("body")
-    if not isinstance(body, bytes) or not body:
+    if not isinstance(body, bytes) or len(body) == 0:
         return None
     truncated = snapshot.get("truncated") is True
     complete = snapshot.get("complete") is not False

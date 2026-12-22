@@ -124,13 +124,13 @@ SUPPORTED_CLAUDE_MODELS = [
         created_at=DISCOVERED_MODEL_CREATED_AT,
     ),
     ModelResponse(
-        id="claude-opus-5-5",
-        display_name="Claude Opus 5.5",
+        id="claude-opus-5-6",
+        display_name="Claude Opus 5.6",
         created_at=DISCOVERED_MODEL_CREATED_AT,
     ),
     ModelResponse(
-        id="claude-sonnet-5-5",
-        display_name="Claude Sonnet 5.5",
+        id="claude-sonnet-5-6",
+        display_name="Claude Sonnet 5.6",
         created_at=DISCOVERED_MODEL_CREATED_AT,
     ),
     ModelResponse(
@@ -233,7 +233,7 @@ def _build_claude_models_response(
 
     # Main-port (Claude Code) view keeps the literal `[1m]`-suffixed
     # variants, which Claude Code's own discovery contract reads.
-    if not desktop and one_m_refs:
+    if not desktop and len(one_m_refs) > 0:
         for model in catalog.models:
             if model.provider_model_ref in one_m_refs:
                 ref = f"{model.provider_model_ref}{ONE_M_CONTEXT_SUFFIX}"
@@ -252,9 +252,9 @@ def _build_claude_models_response(
                 )
     return ModelsListResponse(
         data=models,
-        first_id=models[0].id if models else None,
+        first_id=models[0].id if len(models) > 0 else None,
         has_more=False,
-        last_id=models[-1].id if models else None,
+        last_id=models[-1].id if len(models) > 0 else None,
     )
 
 
@@ -310,9 +310,9 @@ def _build_direct_models_response(
     return ModelsListResponse(
         data=models,
         default_model_id=default_model_id,
-        first_id=models[0].id if models else None,
+        first_id=models[0].id if len(models) > 0 else None,
         has_more=False,
-        last_id=models[-1].id if models else None,
+        last_id=models[-1].id if len(models) > 0 else None,
     )
 
 

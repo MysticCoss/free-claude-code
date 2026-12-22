@@ -18,6 +18,8 @@ import time
 import httpx
 from loguru import logger
 
+from free_claude_code.core.json_types import is_wire_dict
+
 FALLBACK_VERSION = "2.4.6"
 OPENCODE_CHANNEL = "latest"
 OPENCODE_CLIENT_NAME = "desktop"
@@ -58,7 +60,9 @@ async def ensure_opencode_version(*, proxy: str | None = None) -> str:
             timeout=_FETCH_TIMEOUT_S,
             follow_redirects=True,
         ) as client:
-            fetched = await _github_version(client) or await _npm_version(client)
+            fetched = await _github_version(client)
+            if fetched is None:
+                fetched = await _npm_version(client)
         if fetched is not None:
             _version = fetched
     except Exception as exc:
@@ -73,7 +77,7 @@ def _normalize(raw: object) -> str | None:
     version = raw.strip()
     if version.startswith("v"):
         version = version[1:]
-    if _VERSION_RE.match(version):
+    if _VERSION_RE.match(version) is not None:
         return version
     return None
 
@@ -87,7 +91,7 @@ async def _get_json(client: httpx.AsyncClient, url: str) -> object:
                 "User-Agent": "free-claude-code",
             },
         )
-        response.raise_for_status()
+        _ = response.raise_for_status()
         payload: object = response.json()
         return payload
     except Exception:
@@ -95,7 +99,7 @@ async def _get_json(client: httpx.AsyncClient, url: str) -> object:
 
 
 def _field_version(payload: object, key: str) -> str | None:
-    if not isinstance(payload, dict):
+    if not is_wire_dict(payload):
         return None
     return _normalize(payload.get(key))
 

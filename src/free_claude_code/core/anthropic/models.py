@@ -1,10 +1,27 @@
 """Pydantic models for the Anthropic Messages protocol."""
 
-from typing import Any, Literal
+from collections.abc import Mapping, Sequence
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializeAsAny,
+    SkipValidation,
+    field_validator,
+)
 
-from free_claude_code.core.json_types import JsonObject, JsonValue
+from free_claude_code.core.json_types import (
+    JsonObject,
+    JsonValue,
+    is_wire_dict,
+    is_wire_list,
+)
+
+# Serialize decoded JSON at its native depth. Keep SkipValidation outermost so
+# Pydantic retains the JsonValue definition in the standalone Tool schema.
+_DecodedObject = dict[str, SkipValidation[SerializeAsAny[JsonValue]]]
 
 
 class _AnthropicBlockBase(BaseModel):
@@ -20,27 +37,27 @@ class ContentBlockText(_AnthropicBlockBase):
 
 class ContentBlockImage(_AnthropicBlockBase):
     type: Literal["image"]
-    source: dict[str, Any]
+    source: dict[str, object]
 
 
 class ContentBlockDocument(_AnthropicBlockBase):
     """Anthropic document block (e.g. PDF files via the Files API)."""
 
     type: Literal["document"]
-    source: dict[str, Any]
+    source: dict[str, object]
 
 
 class ContentBlockToolUse(_AnthropicBlockBase):
     type: Literal["tool_use"]
     id: str
     name: str
-    input: dict[str, Any]
+    input: dict[str, object]
 
 
 class ContentBlockToolResult(_AnthropicBlockBase):
     type: Literal["tool_result"]
     tool_use_id: str
-    content: str | list[Any] | dict[str, Any]
+    content: str | list[object] | dict[str, object]
 
 
 class ContentBlockThinking(_AnthropicBlockBase):
@@ -60,7 +77,7 @@ class ContentBlockServerToolUse(_AnthropicBlockBase):
     type: Literal["server_tool_use"]
     id: str
     name: str
-    input: dict[str, Any]
+    input: dict[str, object]
 
 
 class ContentBlockWebSearchToolResult(_AnthropicBlockBase):
@@ -102,7 +119,7 @@ class Message(BaseModel):
     @field_validator("content", mode="before")
     @classmethod
     def _flatten_tool_notices(cls, value: object) -> object:
-        if not isinstance(value, list):
+        if not is_wire_list(value):
             return value
         return [_tool_notice_as_text(block) for block in value]
 
@@ -115,39 +132,38 @@ def _tool_notice_as_text(block: object) -> object:
     blocks; the tools themselves are still advertised through ``tools``, so
     only the notice needs to survive.
     """
-    if not isinstance(block, dict):
+    if not is_wire_dict(block):
         return block
-    tool = block.get("tool")
-    tool = tool if isinstance(tool, dict) else {}
+    raw_tool = block.get("tool")
+    tool: Mapping[object, object] = raw_tool if is_wire_dict(raw_tool) else {}
     if block.get("type") == "tool_addition":
         text = _tool_addition_text(tool)
     elif block.get("type") == "tool_removal":
         text = _tool_removal_text(tool)
     else:
         return block
-    notice = {"type": "text", "text": text}
+    notice: dict[str, object] = {"type": "text", "text": text}
     if "cache_control" in block:
         notice["cache_control"] = block["cache_control"]
     return notice
 
 
-def _tool_addition_text(tool: dict[str, object]) -> str:
-    definition = tool.get("definition")
-    if not isinstance(definition, dict):
-        definition = tool
+def _tool_addition_text(tool: Mapping[object, object]) -> str:
+    raw_definition = tool.get("definition")
+    definition = raw_definition if is_wire_dict(raw_definition) else tool
     name = definition.get("name")
     description = definition.get("description")
-    text = f"Tool now available: {name}" if name else "A tool is now available."
-    if description:
+    text = f"Tool now available: {name}" if bool(name) else "A tool is now available."
+    if bool(description):
         text += f" — {description}"
     return text
 
 
-def _tool_removal_text(tool: dict[str, object]) -> str:
+def _tool_removal_text(tool: Mapping[object, object]) -> str:
     name = tool.get("name")
     return (
         f"Tool no longer available: {name}"
-        if name
+        if bool(name)
         else "A tool is no longer available."
     )
 
@@ -156,7 +172,7 @@ class Tool(_AnthropicBlockBase):
     name: str
     type: str | None = None
     description: str | None = None
-    input_schema: dict[str, Any] | None = None
+    input_schema: _DecodedObject | None = None
 
 
 class ThinkingConfig(BaseModel):
@@ -182,20 +198,25 @@ class MessagesRequest(BaseModel):
     temperature: float | None = None
     top_p: float | None = None
     top_k: int | None = None
-    metadata: dict[str, Any] | None = None
+    metadata: _DecodedObject | None = None
     tools: list[Tool] | None = None
     tool_choice: JsonObject | None = None
     thinking: ThinkingConfig | None = None
-    context_management: dict[str, Any] | None = None
-    output_config: dict[str, Any] | None = None
-    mcp_servers: list[dict[str, Any]] | None = None
-    extra_body: dict[str, Any] | None = None
+    context_management: dict[str, object] | None = None
+    output_config: dict[str, object] | None = None
+    mcp_servers: list[dict[str, object]] | None = None
+    extra_body: _DecodedObject | None = None
     # Only native Anthropic passthrough can carry Claude Code's server review.
     safeguards: list[JsonObject] | None = Field(default=None, exclude=True)
     betas: list[str] | None = Field(default=None, exclude=True)
     # Conversation identity forwarded as x-opencode-* headers by the
     # OpenCode providers so the billing dashboard correlates requests.
     fcc_session_id: str | None = Field(default=None, exclude=True)
+
+    @property
+    def listed_tools(self) -> Sequence[Tool]:
+        """Read the tool list without changing omission or null on the wire."""
+        return self.tools if self.tools is not None else ()
 
     @field_validator("max_tokens", mode="before")
     @classmethod
@@ -216,9 +237,9 @@ class TokenCountRequest(BaseModel):
     tools: list[Tool] | None = None
     thinking: ThinkingConfig | None = None
     tool_choice: JsonObject | None = None
-    context_management: dict[str, Any] | None = None
-    output_config: dict[str, Any] | None = None
-    mcp_servers: list[dict[str, Any]] | None = None
+    context_management: dict[str, object] | None = None
+    output_config: dict[str, object] | None = None
+    mcp_servers: list[dict[str, object]] | None = None
     betas: list[str] | None = Field(default=None, exclude=True)
 
 
@@ -232,7 +253,7 @@ class NativeTokenCountMessage(BaseModel):
     model_config = ConfigDict(extra="allow", strict=True)
 
     role: str
-    content: str | list[dict[str, Any]]
+    content: str | list[dict[str, object]]
 
 
 class NativeTokenCountRequest(BaseModel):
@@ -242,8 +263,8 @@ class NativeTokenCountRequest(BaseModel):
 
     model: str = Field(min_length=1)
     messages: list[NativeTokenCountMessage]
-    system: str | list[dict[str, Any]] | None = None
-    tools: list[dict[str, Any]] | None = None
+    system: str | list[dict[str, object]] | None = None
+    tools: list[dict[str, object]] | None = None
 
 
 class Usage(BaseModel):
@@ -262,7 +283,7 @@ class MessagesResponse(BaseModel):
         | ContentBlockToolUse
         | ContentBlockThinking
         | ContentBlockRedactedThinking
-        | dict[str, Any]
+        | dict[str, object]
     ]
     type: Literal["message"] = "message"
     stop_reason: (

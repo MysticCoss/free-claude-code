@@ -7,7 +7,7 @@ import time
 import webbrowser
 from collections.abc import Callable
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
@@ -114,7 +114,7 @@ def _log_port_in_use(settings: Settings) -> None:
         other_program = True
     except OSError:
         other_program = False
-    if status is not None and status["status"] == "running":
+    if status is not None and status.running:
         logger.error(
             "FCC is already running on port {}. Use it at {}, or stop it before "
             "starting another instance.",
@@ -217,7 +217,9 @@ class ServerSupervisor:
         try:
             try:
                 if not owner_lock.acquire():
-                    if existing_server and existing_server(load_server_settings()):
+                    if existing_server is not None and existing_server(
+                        load_server_settings()
+                    ):
                         return
                     raise OSError(
                         errno.EADDRINUSE,
@@ -241,7 +243,7 @@ class ServerSupervisor:
                     except OSError as exc:
                         if (
                             exc.errno == errno.EADDRINUSE
-                            and existing_server
+                            and existing_server is not None
                             and existing_server(settings)
                         ):
                             return
@@ -315,7 +317,7 @@ class ServerSupervisor:
                 self._pending_admin = False
                 return True
 
-        _start_admin_browser(settings, eligible, instance_id=instance_id)
+        _ = _start_admin_browser(settings, eligible, instance_id=instance_id)
 
     def _run_once(
         self,
@@ -352,7 +354,9 @@ class ServerSupervisor:
         asgi_app = build_asgi_app(
             settings,
             restart_callback=self._request_runtime_restart,
-            process_stop_callback=self.process_stop_callback or self.request_stop,
+            process_stop_callback=self.process_stop_callback
+            if self.process_stop_callback is not None
+            else self.request_stop,
         )
         config = uvicorn.Config(
             asgi_app,
@@ -399,7 +403,11 @@ class ServerSupervisor:
         desktop = self._reserve_desktop_listener(settings)
         try:
             with logger.contextualize(instance_id=asgi_app.runtime.instance_id):
-                server.run(sockets=[*sockets, *desktop.sockets] if desktop else sockets)
+                server.run(
+                    sockets=[*sockets, *desktop.sockets]
+                    if desktop is not None
+                    else sockets
+                )
         finally:
             with self._lock:
                 if self._server is server:
@@ -465,7 +473,7 @@ class ServerSupervisor:
         return None
 
     def _request_runtime_restart(self) -> None:
-        self.request_restart()
+        _ = self.request_restart()
 
 
 def load_server_settings() -> Settings:
@@ -473,7 +481,7 @@ def load_server_settings() -> Settings:
 
     settings = get_settings()
     removed = ManagedConfigStore().repair_invalid_provider_proxies()
-    if not removed:
+    if len(removed) == 0:
         return settings
 
     logger.warning(
@@ -486,43 +494,51 @@ def load_server_settings() -> Settings:
     return get_settings()
 
 
+class _ExternalFCCStatus(NamedTuple):
+    instance_id: str
+    running: bool
+
+
 def _external_fcc_status(
     settings: Settings, *, timeout: float
-) -> dict[str, Any] | None:
-    """Return the status payload an FCC instance reports on this port, or None for other servers."""
+) -> _ExternalFCCStatus | None:
+    """Identify the FCC instance on this port and whether it is running."""
     url = f"{local_proxy_root_url(settings)}/admin/api/status"
     with open_local_request(Request(url), timeout=timeout) as response:
         payload = load_json_value(response.read().decode("utf-8"))
-    if not isinstance(payload, dict) or not (
-        isinstance(payload.get("instance_id"), str)
-        and len(payload["instance_id"]) == 32
-        and payload.get("status") in {"running", "stopping"}
+    if not isinstance(payload, dict):
+        return None
+    instance_id = payload.get("instance_id")
+    state = payload.get("status")
+    if not (
+        isinstance(instance_id, str)
+        and len(instance_id) == 32
+        and state in ("running", "stopping")
         and isinstance(payload.get("host"), str)
         and payload.get("port") == settings.port
         and isinstance(payload.get("provider_status"), list)
         and isinstance(payload.get("cached_models"), dict)
     ):
         return None
-    return payload
+    return _ExternalFCCStatus(instance_id, running=state == "running")
 
 
 def open_admin_when_ready(
     settings: Settings, *, stop_event: threading.Event | None = None
 ) -> bool:
     """Recognize an external FCC instance and attempt to open its local Admin page."""
-    stop = stop_event or threading.Event()
+    stop = stop_event if stop_event is not None else threading.Event()
     deadline = time.monotonic() + 30.0
     while not stop.is_set() and time.monotonic() < deadline:
         try:
             status = _external_fcc_status(settings, timeout=1.5)
             if status is None:
                 return False
-            if status["status"] == "running" and not stop.is_set():
-                instance_id: str = status["instance_id"]
+            if status.running and not stop.is_set():
                 completed = _start_admin_browser(
                     settings,
                     lambda: not stop.is_set(),
-                    instance_id=instance_id,
+                    instance_id=status.instance_id,
                 )
                 # This extra launcher is about to exit: allow a brief URL handoff.
                 handoff_deadline = time.monotonic() + _BROWSER_HANDOFF_SECONDS
@@ -535,5 +551,5 @@ def open_admin_when_ready(
             return False
         except URLError, OSError:
             pass
-        stop.wait(0.15)
+        _ = stop.wait(0.15)
     return False

@@ -53,7 +53,7 @@ def _await_http(port: int, timeout_s: float = 15.0) -> None:
         try:
             try:
                 connection.request("GET", "/admin/api/status")
-                connection.getresponse().read()
+                _ = connection.getresponse().read()
             finally:
                 connection.close()
             return

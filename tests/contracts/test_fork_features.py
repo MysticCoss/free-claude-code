@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pytest
 
+from free_claude_code.core.json_types import is_wire_dict, is_wire_list, json_text
+
 ROOT = Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "tests" / "fork_features.toml"
 
@@ -21,19 +23,18 @@ REGISTRY = ROOT / "tests" / "fork_features.toml"
 @cache
 def _features() -> list[dict[str, object]]:
     features: object = tomllib.loads(REGISTRY.read_text(encoding="utf-8"))["feature"]
-    assert isinstance(features, list) and features
+    assert is_wire_list(features) and len(features) > 0
     result: list[dict[str, object]] = []
     for feature in features:
-        assert isinstance(feature, dict)
+        assert is_wire_dict(feature)
         result.append({str(key): value for key, value in feature.items()})
     return result
 
 
 def _strings(feature: dict[str, object], key: str) -> list[str]:
     values = feature[key]
-    assert isinstance(values, list) and values, f"{feature['id']}: empty {key}"
-    assert all(isinstance(value, str) for value in values)
-    return [str(value) for value in values]
+    assert is_wire_list(values) and len(values) > 0, f"{feature['id']}: empty {key}"
+    return [json_text(value) for value in values]
 
 
 @cache
@@ -61,7 +62,7 @@ def test_feature_sources_exist(feature: dict[str, object]) -> None:
     missing = [
         path for path in _strings(feature, "sources") if not (ROOT / path).is_file()
     ]
-    assert not missing, f"{feature['id']}: source files gone: {missing}"
+    assert len(missing) == 0, f"{feature['id']}: source files gone: {missing}"
 
 
 @pytest.mark.parametrize("feature", _features(), ids=_ids())
@@ -69,11 +70,11 @@ def test_feature_sentinel_tests_exist(feature: dict[str, object]) -> None:
     missing: list[str] = []
     for sentinel in _strings(feature, "sentinels"):
         path, separator, name = sentinel.partition("::")
-        assert separator and name.startswith("test_"), sentinel
+        assert separator != "" and name.startswith("test_"), sentinel
         file = ROOT / path
         if not file.is_file() or name not in _test_names(file):
             missing.append(sentinel)
-    assert not missing, (
+    assert len(missing) == 0, (
         f"{feature['id']}: sentinel tests gone: {missing}. Port them to the new "
         "code; never drop them to make a merge pass (see tests/fork_features.toml)."
     )

@@ -72,7 +72,7 @@ def test_settings_http_timeouts_reach_provider_client() -> None:
     with patch(
         "free_claude_code.providers.openai_chat.client.AsyncOpenAI"
     ) as mock_openai:
-        NvidiaNimProvider(config, admission=immediate_admission())
+        _ = NvidiaNimProvider(config, admission=immediate_admission())
         timeout = keyword_arguments(mock_openai.call_args)["timeout"]
 
     assert isinstance(timeout, httpx2.Timeout)
@@ -133,7 +133,7 @@ async def test_settings_max_concurrency_limits_in_flight_provider_calls() -> Non
     finally:
         release.set()
         for task in tasks:
-            task.cancel()
+            _ = task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
@@ -165,7 +165,7 @@ async def test_settings_rate_limit_holds_excess_calls_in_window() -> None:
         await asyncio.sleep(0.1)
         assert not second_task.done()
     finally:
-        second_task.cancel()
+        _ = second_task.cancel()
         await asyncio.gather(second_task, return_exceptions=True)
 
 
@@ -175,7 +175,7 @@ def test_settings_host_port_bind_configured_loopback() -> None:
     assert (settings.host, settings.port) != ("0.0.0.0", 8082)
 
     with ServerSockets.reserve(settings.host, settings.port) as reserved:
-        assert reserved.sockets
+        assert len(reserved.sockets) > 0
         address: tuple[str, int] = reserved.sockets[0].getsockname()
         bound_port = address[1]
         assert bound_port not in (0, 8082, 8083)
@@ -196,7 +196,7 @@ def test_settings_explicit_ephemeral_port_is_honored() -> None:
     settings = Settings(host="127.0.0.1", port=free_port)
 
     with ServerSockets.reserve(settings.host, settings.port) as reserved:
-        assert reserved.sockets
+        assert len(reserved.sockets) > 0
         assert {listener.getsockname()[1] for listener in reserved.sockets} == {
             free_port
         }

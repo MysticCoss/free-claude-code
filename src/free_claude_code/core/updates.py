@@ -7,7 +7,8 @@ the network; this module only computes values and validates config strings.
 import re
 import tomllib
 
-from .version import _UNKNOWN_VERSION
+from .json_types import is_wire_dict, is_wire_list
+from .version import UNKNOWN_VERSION
 
 # GitHub repository slugs allow alphanumerics plus . _ - and may not start
 # or end with a separator, so reject ".." traversal implicitly.
@@ -32,7 +33,7 @@ def update_capable(version: str) -> bool:
     would fight the editable tree, so in-app updates are disabled there.
     """
 
-    return version != _UNKNOWN_VERSION
+    return version != UNKNOWN_VERSION
 
 
 def version_tuple(version: str) -> tuple[int, ...] | None:
@@ -57,7 +58,7 @@ def fork_revision_tuple(version: str) -> tuple[int, ...]:
     """
 
     _, separator, local = version.strip().partition("+")
-    if not separator:
+    if separator == "":
         return ()
     match = _FORK_LABEL_PATTERN.fullmatch(local)
     if match is None:
@@ -87,8 +88,8 @@ def is_newer_version(candidate: str, current: str) -> bool:
         return padded_candidate > padded_current
     candidate_fork = fork_revision_tuple(candidate)
     current_fork = fork_revision_tuple(current)
-    if not candidate_fork or not current_fork:
-        return bool(candidate_fork) and not current_fork
+    if len(candidate_fork) == 0 or len(current_fork) == 0:
+        return len(candidate_fork) > 0 and len(current_fork) == 0
     fork_width = max(len(candidate_fork), len(current_fork))
     return _padded(candidate_fork, fork_width) > _padded(current_fork, fork_width)
 
@@ -100,8 +101,8 @@ def parse_pyproject_version(text: str) -> str | None:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    project = data.get("project")
-    if not isinstance(project, dict):
+    project: object = data.get("project")
+    if not is_wire_dict(project):
         return None
     version = project.get("version")
     return version if isinstance(version, str) else None
@@ -114,14 +115,14 @@ def parse_pyproject_python(text: str) -> str | None:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return None
-    project = data.get("project")
-    if not isinstance(project, dict):
+    project: object = data.get("project")
+    if not is_wire_dict(project):
         return None
     requirement = project.get("requires-python")
     if not isinstance(requirement, str):
         return None
     match = _EXACT_PYTHON_PATTERN.fullmatch(requirement.strip())
-    return match.group(1) if match else None
+    return match.group(1) if match is not None else None
 
 
 def parse_receipt_extras(text: str, package: str) -> tuple[str, ...]:
@@ -135,28 +136,29 @@ def parse_receipt_extras(text: str, package: str) -> tuple[str, ...]:
         data = tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return ()
-    tool = data.get("tool")
-    if not isinstance(tool, dict):
+    tool: object = data.get("tool")
+    if not is_wire_dict(tool):
         return ()
     requirements = tool.get("requirements")
-    if not isinstance(requirements, list):
+    if not is_wire_list(requirements):
         return ()
     wanted = _distribution_name(package)
     for requirement in requirements:
-        if not isinstance(requirement, dict):
+        if not is_wire_dict(requirement):
             continue
         name = requirement.get("name")
         if not isinstance(name, str) or _distribution_name(name) != wanted:
             continue
         extras = requirement.get("extras")
-        if not isinstance(extras, list):
+        if not is_wire_list(extras):
             return ()
         return tuple(
             sorted(
                 {
                     extra
                     for extra in extras
-                    if isinstance(extra, str) and _EXTRA_NAME_PATTERN.fullmatch(extra)
+                    if isinstance(extra, str)
+                    and _EXTRA_NAME_PATTERN.fullmatch(extra) is not None
                 }
             )
         )
@@ -171,7 +173,7 @@ def torch_backend(version: str) -> str | None:
     """
 
     _, separator, label = version.strip().partition("+")
-    if separator and _TORCH_BACKEND_PATTERN.fullmatch(label):
+    if separator != "" and _TORCH_BACKEND_PATTERN.fullmatch(label) is not None:
         return label
     return None
 
@@ -187,9 +189,9 @@ def validate_update_repo(value: str) -> str:
 
     owner, separator, repository = value.strip().partition("/")
     if (
-        not separator
-        or not _REPO_SEGMENT_PATTERN.fullmatch(owner)
-        or not _REPO_SEGMENT_PATTERN.fullmatch(repository)
+        separator == ""
+        or _REPO_SEGMENT_PATTERN.fullmatch(owner) is None
+        or _REPO_SEGMENT_PATTERN.fullmatch(repository) is None
     ):
         raise ValueError(
             "FCC_UPDATE_REPO must be a GitHub 'owner/repo' slug "
@@ -204,7 +206,7 @@ def validate_update_branch(value: str) -> str:
     branch = value.strip()
     segments = branch.split("/")
     if (
-        not branch
+        branch == ""
         or ".." in branch
         or not all(_BRANCH_SEGMENT_PATTERN.fullmatch(segment) for segment in segments)
     ):

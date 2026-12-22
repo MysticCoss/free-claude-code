@@ -174,4 +174,4 @@ def test_1m_model_list_is_trimmed_deduplicated_and_idempotent() -> None:
 
 def test_compaction_model_must_be_a_provider_model_ref() -> None:
     with pytest.raises(ValueError, match="MODEL_COMPACT"):
-        _settings(MODEL_COMPACT="no-slash")
+        _ = _settings(MODEL_COMPACT="no-slash")

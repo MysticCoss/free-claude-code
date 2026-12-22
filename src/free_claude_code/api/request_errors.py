@@ -36,7 +36,7 @@ WireApi = Literal["messages", "responses", "gemini", "chat"]
 
 
 def require_non_empty_messages(messages: Sequence[object]) -> None:
-    if not messages:
+    if len(messages) == 0:
         raise InvalidRequestError("messages cannot be empty")
 
 
@@ -134,11 +134,11 @@ async def read_redacted_request_body(request: Request) -> tuple[str | None, bool
             raw = await request.body()
         except Exception:
             return None, False
-        if not raw:
+        if len(raw) == 0:
             return None, False
         truncated, complete = False, True
     text = raw.decode("utf-8", errors="replace")
-    if not text.strip():
+    if text.strip() == "":
         return None, False
     redacted, capped = redact_and_truncate(text)
     cut_short = capped or truncated or not complete
@@ -222,7 +222,7 @@ async def log_api_error_forensics(
         key: "[REDACTED]" if key == "key" else value
         for key, value in request.query_params.items()
     }
-    if query:
+    if len(query) > 0:
         logger.error(
             "{} query request_id={} query={}",
             context,

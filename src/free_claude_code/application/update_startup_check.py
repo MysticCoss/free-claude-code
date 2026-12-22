@@ -45,9 +45,9 @@ def main(arguments: Sequence[str] = ()) -> int:
     environment with.
     """
 
-    if arguments:
+    if len(arguments) > 0:
         unpinned = _unpinned(Path(arguments[0]))
-        if unpinned:
+        if len(unpinned) > 0:
             print(
                 f"{UNPINNED}, which may be out of date: " + ", ".join(unpinned),
                 file=sys.stderr,
@@ -63,7 +63,7 @@ def main(arguments: Sequence[str] = ()) -> int:
             entry_point.load()
     for name in SERVER_MODULES:
         try:
-            importlib.import_module(name)
+            _ = importlib.import_module(name)
         except ModuleNotFoundError as error:
             if not _moved(error.name, name):
                 raise
@@ -83,7 +83,7 @@ def _unpinned(constraints: Path) -> list[str]:
     pinned = {_normalized(DISTRIBUTION)}
     for line in constraints.read_text(encoding="utf-8").splitlines():
         found = PIN.match(line)
-        if found:
+        if found is not None:
             pinned.add(_normalized(found.group(1)))
     # Only what uv installed here: a PYTHONPATH may add more.
     environment = Path(sys.prefix).resolve()

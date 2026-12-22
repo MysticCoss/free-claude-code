@@ -31,6 +31,7 @@ from free_claude_code.core.gateway_model_ids import (
     decode_gateway_model_id,
 )
 from free_claude_code.core.gemini import GeminiRequest
+from free_claude_code.core.json_types import is_wire_dict, optional_string
 from free_claude_code.core.openai_responses import OpenAIResponsesRequest
 from free_claude_code.core.reasoning import ReasoningPolicy
 from free_claude_code.core.trace import trace_event
@@ -68,9 +69,9 @@ def _strip_1m_suffix(model: str) -> str:
 
 def _block_text(block: object) -> str | None:
     text = getattr(block, "text", None)
-    if text is None and isinstance(block, dict):
+    if text is None and is_wire_dict(block):
         text = block.get("text")
-    return text
+    return optional_string(text)
 
 
 def _carries_compaction_prompt(message: Message) -> bool:
@@ -93,7 +94,7 @@ def _is_compaction_request(request: MessagesRequest) -> bool:
     if isinstance(system, list):
         for block in system:
             text = _block_text(block)
-            if text and COMPACT_SYSTEM_MARKER in text:
+            if text not in (None, "") and COMPACT_SYSTEM_MARKER in text:
                 return True
     # Claude Code appends system-reminder messages *after* the compaction
     # prompt and sends the prompt inside a block list (following tool_result
@@ -266,7 +267,11 @@ class ModelRouter:
                     self._target_from_ref(entry.model, entry.api_key_number),
                     entry.reasoning,
                 )
-                for entry in self._settings.model_fallbacks or ()
+                for entry in (
+                    self._settings.model_fallbacks
+                    if self._settings.model_fallbacks is not None
+                    else ()
+                )
             ),
         )
         return self._with_alternate_keys(configured)[1:]
@@ -285,10 +290,11 @@ class ModelRouter:
         seen: set[ProviderModelTarget] = set()
         for candidate in candidates:
             target = candidate.target
-            keys = self._settings.provider_api_keys(target.provider_id) or ()
+            keys = self._settings.provider_api_keys(target.provider_id)
+            key_count = len(keys) if keys is not None else 0
             numbers = (
                 target.api_key_number,
-                *(n for n in range(1, len(keys) + 1) if n != target.api_key_number),
+                *(n for n in range(1, key_count + 1) if n != target.api_key_number),
             )
             for number in numbers:
                 alternate = replace(target, api_key_number=number)
@@ -355,7 +361,7 @@ class ModelRouter:
             )
 
         provider_id, separator, provider_model = model_name.partition("/")
-        if not separator:
+        if separator == "":
             return None, None, False
         if provider_id not in self._settings.provider_ids:
             if provider_id.startswith("custom_"):
@@ -363,7 +369,7 @@ class ModelRouter:
                     provider_id, self._settings.provider_ids
                 )
             return None, None, False
-        if not provider_model:
+        if provider_model == "":
             return None, None, False
         return provider_id, provider_model, False
 
@@ -479,7 +485,8 @@ class ModelRouter:
         resolved: ResolvedModelRoute | None = None,
     ) -> RoutedTokenCountRequest:
         """Return an internal token-count request context."""
-        resolved = resolved or self.resolve(request.model)
+        if resolved is None:
+            resolved = self.resolve(request.model)
         routed = request.model_copy(
             update={"model": resolved.primary.provider_model}, deep=True
         )

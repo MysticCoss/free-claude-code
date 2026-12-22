@@ -19,6 +19,7 @@ from xml.parsers.expat import ExpatError
 
 from free_claude_code.cli import macos_app
 from free_claude_code.cli.desktop_assets import export_app_icon
+from free_claude_code.core.json_types import is_wire_dict
 
 _ASK_VERSION = """\
 import ctypes, sys
@@ -39,7 +40,7 @@ def refresh() -> None:
     if _native_launcher_packaged():
         # The Desktop stays as it is: nobody may be there to answer when macOS
         # asks whether a background process may write to it.
-        macos_app.install(desktop_link=False)
+        _ = macos_app.install(desktop_link=False)
     else:
         _replace_with_script(app)
 
@@ -54,7 +55,7 @@ def _starts(app: Path) -> bool:
             runtime: object = plistlib.load(stream)
     except OSError, ValueError, ExpatError:
         return False
-    if not isinstance(runtime, dict):
+    if not is_wire_dict(runtime):
         return False
     executable = Path(str(runtime.get("PythonExecutable")))
     library = Path(str(runtime.get("PythonLibrary")))
@@ -106,14 +107,14 @@ def _replace_with_script(app: Path) -> None:
         resources.mkdir(parents=True)
         executable = staged / "Contents/MacOS/fcc-desktop"
         executable.parent.mkdir()
-        executable.write_text(
+        _ = executable.write_text(
             f'#!/bin/sh\nexec {shlex.quote(str(command))} "$@"\n',
             encoding="utf-8",
             newline="\n",
         )
         executable.chmod(0o755)
         export_app_icon(resources / "AppIcon.icns")
-        (resources / macos_app.OWNER_FILE).write_text(
+        _ = (resources / macos_app.OWNER_FILE).write_text(
             macos_app.BUNDLE_ID + "\n", encoding="utf-8"
         )
         with (staged / "Contents/Info.plist").open("wb") as stream:
@@ -130,11 +131,11 @@ def _replace_with_script(app: Path) -> None:
                 },
                 stream,
             )
-        app.rename(backup)
+        _ = app.rename(backup)
         try:
-            staged.rename(app)
+            _ = staged.rename(app)
         except OSError:
-            backup.rename(app)
+            _ = backup.rename(app)
             raise
     finally:
         if app.exists():

@@ -163,7 +163,7 @@ def test_both_ports_reuse_one_pooled_upstream_connection() -> None:
             self.send_response(200)
             self.send_header("Content-Length", "2")
             self.end_headers()
-            self.wfile.write(b"ok")
+            _ = self.wfile.write(b"ok")
 
         @override
         def log_message(self, format: str, *args: object) -> None:
@@ -181,7 +181,7 @@ def test_both_ports_reuse_one_pooled_upstream_connection() -> None:
             await clients[0].aclose()
             await _respond(send, {})
             return
-        if not clients:
+        if len(clients) == 0:
             clients.append(httpx.AsyncClient(trust_env=False))
         response = await clients[0].get(f"http://127.0.0.1:{upstream.server_port}/")
         await _respond(send, {"upstream": response.text})
@@ -189,14 +189,14 @@ def test_both_ports_reuse_one_pooled_upstream_connection() -> None:
     settings = _settings()
     try:
         with _served(settings, relay):
-            _await_served(settings.port)
+            _ = _await_served(settings.port)
             try:
-                _await_served(settings.claude_desktop_port)
+                _ = _await_served(settings.claude_desktop_port)
                 for _ in range(3):
                     assert _get(settings.port) == {"upstream": "ok"}
                     assert _get(settings.claude_desktop_port) == {"upstream": "ok"}
             finally:
-                _get(settings.port, "/close")
+                _ = _get(settings.port, "/close")
         assert len(connections) == 1
     finally:
         upstream.shutdown()
@@ -243,7 +243,7 @@ def test_configuration_restart_serves_the_desktop_port_again() -> None:
     settings = _settings()
     with _served(settings) as supervisor:
         first = _await_served(settings.claude_desktop_port)
-        _await_served(settings.port)
+        _ = _await_served(settings.port)
         assert supervisor.request_restart()
         deadline = time.monotonic() + 15
         while True:

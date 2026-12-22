@@ -141,7 +141,7 @@ def test_installed_update_runs_launcher_and_survives_replacement(
     command = (
         f'"{os.environ.get("COMSPEC", "cmd.exe")}" /d /s /c ""{launcher}" {arguments}"'
         if os.name == "nt"
-        else [launcher, *([arguments] if arguments else [])]
+        else [launcher, *([arguments] if arguments != "" else [])]
     )
     result = subprocess.run(
         command,
@@ -166,7 +166,7 @@ def test_installed_update_runs_launcher_and_survives_replacement(
     if outcome == "options":
         assert "takes no options" in result.stderr
     # The wrapper removes the staged launcher on every path.
-    assert not list(temp.glob("fcc-update-*"))
+    assert len(list(temp.glob("fcc-update-*"))) == 0
     result = subprocess.run(
         [uv, "tool", "uninstall", "free-claude-code"],
         env=env,
