@@ -11,6 +11,10 @@ def _repo_root() -> Path:
 
 
 def test_hooks_reject_suppressions_and_legacy_annotations(tmp_path: Path) -> None:
+    if shutil.which("git") is None:
+        # Older in-app update gates run this suite from a source archive on
+        # machines that may have no Git; prek needs a Git repository.
+        pytest.skip("git is required to run the pre-commit hooks")
     banned = {
         "suppressions": [
             f"x = 1  # {'type'}: ignore",
