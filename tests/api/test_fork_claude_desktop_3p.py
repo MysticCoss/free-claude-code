@@ -485,7 +485,7 @@ def test_desktop_listener_advertises_claude_prefixed_ids() -> None:
     # The no-thinking variant shares the desktop prefix scheme.
     assert desktop_model_id("deepseek/deepseek-chat", no_thinking=True) in ids
     # Genuine Claude aliases are untouched.
-    assert "claude-sonnet-5-5" in ids
+    assert "claude-sonnet-5-6" in ids
 
 
 def test_desktop_listener_annotates_1m_base_entries() -> None:

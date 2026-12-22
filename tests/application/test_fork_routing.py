@@ -21,7 +21,7 @@ from free_claude_code.core.gateway_model_ids import gateway_model_id
 from free_claude_code.core.json_types import JsonObject, JsonValue
 
 RETIRED = "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
-REPLACEMENT = "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+REPLACEMENT = "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
 def _settings(**values: object) -> Settings:
