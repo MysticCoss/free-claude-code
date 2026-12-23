@@ -39,6 +39,7 @@ from free_claude_code.config.settings import Settings
 from free_claude_code.core.async_rwlock import AsyncReadWriteLock
 from free_claude_code.core.async_tasks import run_sync_owned
 from free_claude_code.core.json_types import JsonObject
+from free_claude_code.core.text import text_or
 from free_claude_code.core.updates import update_capable
 from free_claude_code.core.version import package_version
 from free_claude_code.messaging.voice import Transcriber
@@ -68,7 +69,7 @@ _PROVIDER_CHECK_FAILURE_MESSAGE = (
 def startup_failure_message(settings: Settings, exc: Exception) -> str:
     """Return the existing concise ASGI startup failure message."""
     if isinstance(exc, ApplicationUnavailableError):
-        return exc.message.strip() or "Server startup failed."
+        return text_or(exc.message.strip(), "Server startup failed.")
     if settings.log_api_error_tracebacks:
         return f"{type(exc).__name__}: {exc}"
     return f"Server startup failed: exc_type={type(exc).__name__}"
@@ -94,7 +95,7 @@ async def _await_owned_task[T](
             if cancellation is None:
                 cancellation = exc
                 if cancel_on_interrupt is not None and cancel_on_interrupt():
-                    task.cancel()
+                    _ = task.cancel()
     try:
         result = task.result()
     except BaseException as exc:
@@ -136,9 +137,11 @@ class ApplicationRuntime:
         self._folder_picker = NativeFolderPicker()
         self._restart_callback = restart_callback
         self._process_stop_callback = process_stop_callback
-        self._updates = updates or UpdateService()
+        self._updates = updates if updates is not None else UpdateService()
         self._update_task: asyncio.Task[None] | None = None
-        self._connected_accounts = dict(connected_accounts or {})
+        self._connected_accounts = (
+            dict(connected_accounts) if connected_accounts is not None else {}
+        )
         self._connected_account_revisions = {
             provider_id: manager.status().revision
             for provider_id, manager in self._connected_accounts.items()
@@ -271,7 +274,7 @@ class ApplicationRuntime:
             self._messaging.cancel_background_tasks()
             for task in self._startup_tasks:
                 if not task.done():
-                    task.cancel()
+                    _ = task.cancel()
             await self._integrations.wait_background_tasks()
             await self._messaging.wait_background_tasks()
             results = await asyncio.gather(*self._startup_tasks, return_exceptions=True)
@@ -334,7 +337,7 @@ class ApplicationRuntime:
             rejected = [
                 check for check in checks if check.status == CredentialStatus.REJECTED
             ]
-            if rejected:
+            if len(rejected) > 0:
                 return prepared.validation_response() | {
                     "applied": False,
                     "valid": False,
@@ -372,7 +375,7 @@ class ApplicationRuntime:
     ) -> JsonObject:
         assert prepared.settings is not None
         async with self._config_publication.write():
-            if prepared.pending_fields:
+            if len(prepared.pending_fields) > 0:
                 result = await commit()
             else:
                 result: JsonObject = {}
@@ -386,7 +389,7 @@ class ApplicationRuntime:
                     reason="admin_apply",
                 )
             self._pending_fields = list(prepared.pending_fields)
-            automatic = bool(prepared.pending_fields and self._signal_restart())
+            automatic = len(prepared.pending_fields) > 0 and self._signal_restart()
             if automatic:
                 self._pending_fields = []
             result["restart"] = self._restart_metadata(
@@ -415,7 +418,7 @@ class ApplicationRuntime:
             "startup": {
                 **self.provider_manager.catalog_status(),
                 "code": self._code_service.storage_status()
-                if self._code_service
+                if self._code_service is not None
                 else {"state": "disabled"},
                 "messaging": self._messaging.snapshot(),
                 "integrations": self._integrations.snapshot(),
@@ -434,7 +437,7 @@ class ApplicationRuntime:
 
     async def test_provider(self, provider_id: str) -> JsonObject:
         result = await self.provider_manager.refresh_provider(provider_id)
-        if result.failed_provider_ids:
+        if len(result.failed_provider_ids) > 0:
             return {
                 "provider_id": provider_id,
                 "ok": False,
@@ -597,7 +600,7 @@ class ApplicationRuntime:
         update_task = self._update_task
         self._update_task = None
         if update_task is not None:
-            update_task.cancel()
+            _ = update_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await update_task
         if not await best_effort("folder_picker.close", self._folder_picker.close()):

@@ -225,7 +225,7 @@ def test_desktop_listener_refused_when_ports_collide() -> None:
 
 def test_settings_reject_same_port_when_desktop_enabled() -> None:
     with pytest.raises(ValidationError, match="CLAUDE_DESKTOP_PORT"):
-        Settings(
+        _ = Settings(
             port=8083,
             claude_desktop_port=8083,
             enable_claude_desktop_3p=True,
@@ -294,7 +294,7 @@ _DESKTOP_VENDOR_BLACKLIST = re.compile(
 
 def _desktop_name_filter_passes(model_id: str) -> bool:
     lowered = model_id.lower()
-    if _DESKTOP_VENDOR_BLACKLIST.search(lowered):
+    if _DESKTOP_VENDOR_BLACKLIST.search(lowered) is not None:
         return False
     return any(
         token in lowered for token in ("claude", *_DESKTOP_FAMILY_TIERS, "anthropic")
@@ -308,7 +308,7 @@ def test_desktop_catalog_entries_all_survive_desktop_discovery_filter() -> None:
         base_url=_DESKTOP_BASE_URL,
     )
 
-    assert entries
+    assert len(entries) > 0
     rejected = [
         str(entry["id"])
         for entry in entries
@@ -447,7 +447,7 @@ def test_main_port_catalog_keeps_raw_ids_without_tier_field() -> None:
         {"open_router": ["qwen/qwen3.8-flash"]},
     )
 
-    assert entries
+    assert len(entries) > 0
     assert all("anthropic_family_tier" not in entry for entry in entries)
     ids = {str(entry["id"]) for entry in entries}
     assert "anthropic/deepseek/deepseek-chat" in ids
@@ -464,7 +464,7 @@ def test_disabled_desktop_port_catalog_keeps_main_port_form() -> None:
         base_url=_DESKTOP_BASE_URL,
     )
 
-    assert entries
+    assert len(entries) > 0
     assert all("anthropic_family_tier" not in entry for entry in entries)
     ids = {str(entry["id"]) for entry in entries}
     assert "anthropic/open_router/qwen/qwen3.8-flash" in ids
@@ -485,7 +485,7 @@ def test_desktop_listener_advertises_claude_prefixed_ids() -> None:
     # The no-thinking variant shares the desktop prefix scheme.
     assert desktop_model_id("deepseek/deepseek-chat", no_thinking=True) in ids
     # Genuine Claude aliases are untouched.
-    assert "claude-sonnet-5-5" in ids
+    assert "claude-sonnet-5-6" in ids
 
 
 def test_desktop_listener_annotates_1m_base_entries() -> None:
@@ -584,7 +584,7 @@ def test_main_port_reports_no_desktop_context_fields_to_claude_code() -> None:
     response = TestClient(app, base_url=_MAIN_BASE_URL).get("/v1/models")
     entries = object_array(response_object(response)["data"])
 
-    assert entries
+    assert len(entries) > 0
     assert all("max_input_tokens" not in entry for entry in entries)
     assert all("supports_1m" not in entry for entry in entries)
 

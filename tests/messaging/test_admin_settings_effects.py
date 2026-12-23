@@ -159,7 +159,7 @@ async def test_max_message_log_entries_per_chat_wires_session_store_cap(
 
 def _fake_riva_client(
     transcript: str,
-) -> tuple[SimpleNamespace, MagicMock, MagicMock, MagicMock]:
+) -> tuple[SimpleNamespace, MagicMock, MagicMock, MagicMock, MagicMock]:
     response = SimpleNamespace(
         results=[
             SimpleNamespace(
@@ -167,15 +167,18 @@ def _fake_riva_client(
             )
         ]
     )
-    asr_service = MagicMock()
-    asr_service.offline_recognize.return_value = response
-    auth = MagicMock()
-    client = MagicMock()
-    client.Auth.return_value = auth
-    client.ASRService.return_value = asr_service
-    client.RecognitionConfig.return_value = object()
-    riva = SimpleNamespace(__path__=[], client=client)
-    return riva, client, asr_service, auth
+    recognize = MagicMock(return_value=response)
+    close_channel = MagicMock()
+    auth = MagicMock(
+        return_value=SimpleNamespace(channel=SimpleNamespace(close=close_channel))
+    )
+    recognition_config = MagicMock(return_value=object())
+    client = SimpleNamespace(
+        Auth=auth,
+        ASRService=MagicMock(return_value=SimpleNamespace(offline_recognize=recognize)),
+        RecognitionConfig=recognition_config,
+    )
+    return client, auth, recognition_config, recognize, close_channel
 
 
 @pytest.mark.asyncio
@@ -197,8 +200,11 @@ async def test_nim_whisper_model_selects_matching_riva_function_id(
     assert isinstance(transcriber, NvidiaNimTranscriber)
     try:
         wav = tmp_path / "note.wav"
-        wav.write_bytes(b"audio bytes")
-        riva, client, asr_service, auth = _fake_riva_client("hola mundo")
+        _ = wav.write_bytes(b"audio bytes")
+        client, auth, recognition_config, recognize, close_channel = _fake_riva_client(
+            "hola mundo"
+        )
+        riva = SimpleNamespace(__path__=[], client=client)
         with patch.dict(
             "sys.modules",
             {"riva": riva, "riva.client": client},
@@ -206,7 +212,7 @@ async def test_nim_whisper_model_selects_matching_riva_function_id(
             assert await transcriber.transcribe(wav) == "hola mundo"
         assert expected_function_id == "a9eeee8f-b509-4712-b19d-194361fa5f31"
         assert expected_language == "es-US"
-        client.Auth.assert_called_once_with(
+        auth.assert_called_once_with(
             use_ssl=True,
             uri="grpc.nvcf.nvidia.com:443",
             metadata_args=[
@@ -214,12 +220,12 @@ async def test_nim_whisper_model_selects_matching_riva_function_id(
                 ["authorization", "Bearer test-nim-key"],
             ],
         )
-        client.RecognitionConfig.assert_called_once_with(
+        recognition_config.assert_called_once_with(
             language_code=expected_language,
             max_alternatives=1,
             verbatim_transcripts=True,
         )
-        asr_service.offline_recognize.assert_called_once()
-        auth.channel.close.assert_called_once_with()
+        recognize.assert_called_once()
+        close_channel.assert_called_once_with()
     finally:
         await transcriber.close()

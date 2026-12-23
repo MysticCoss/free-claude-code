@@ -8,6 +8,7 @@ it also runs from a source archive.
 """
 
 import tomllib
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,7 @@ from free_claude_code.config.provider_catalog import (
     OPENCODE_GO_DEFAULT_BASE,
     OPENCODE_ZEN_DEFAULT_BASE,
 )
+from free_claude_code.core.json_types import is_wire_dict, is_wire_list, json_text
 from free_claude_code.core.updates import fork_revision_tuple
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,35 +30,33 @@ def _text(path: str) -> str:
     return (ROOT / path).read_text(encoding="utf-8")
 
 
-def _pyproject() -> dict[str, object]:
-    return tomllib.loads(_text("pyproject.toml"))
+def _table(value: object) -> Mapping[object, object]:
+    assert is_wire_dict(value)
+    return value
+
+
+def _pyproject() -> Mapping[object, object]:
+    return _table(tomllib.loads(_text("pyproject.toml")))
 
 
 def test_version_is_a_static_fork_label() -> None:
     # The in-app updater reads [project].version from the branch archive,
     # which has no .git: upstream's dynamic hatch-vcs version cannot work.
     data = _pyproject()
-    project = data["project"]
-    assert isinstance(project, dict)
-    assert "version" not in project.get("dynamic", [])
-    version = project["version"]
-    assert isinstance(version, str)
-    assert fork_revision_tuple(version) != ()
-    build = data["build-system"]
-    assert isinstance(build, dict)
-    assert not any("hatch-vcs" in str(req) for req in build["requires"])
-    tool = data.get("tool", {})
-    assert isinstance(tool, dict)
-    hatch = tool.get("hatch", {})
-    assert isinstance(hatch, dict)
+    project = _table(data["project"])
+    dynamic = project.get("dynamic", [])
+    assert is_wire_list(dynamic)
+    assert "version" not in dynamic
+    assert fork_revision_tuple(json_text(project["version"])) != ()
+    requires = _table(data["build-system"])["requires"]
+    assert is_wire_list(requires)
+    assert not any("hatch-vcs" in str(requirement) for requirement in requires)
+    hatch = _table(_table(data.get("tool", {})).get("hatch", {}))
     assert "version" not in hatch
 
 
 def test_update_check_entry_point_is_registered() -> None:
-    project = _pyproject()["project"]
-    assert isinstance(project, dict)
-    scripts = project["scripts"]
-    assert isinstance(scripts, dict)
+    scripts = _table(_table(_pyproject()["project"])["scripts"])
     assert scripts["_fcc-update-check"] == "free_claude_code.updater.check:main"
 
 

@@ -42,17 +42,17 @@ def branch_server(
     requests: list[str] = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
+        def do_GET(self) -> None:
             requests.append(self.path)
             payload = metadata.encode()
             self.send_response(status)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            self.wfile.write(payload)
+            _ = self.wfile.write(payload)
 
         @override
-        def log_message(self, format: object, *args: object):
+        def log_message(self, format: object, *args: object) -> None:
             pass
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -126,7 +126,7 @@ def installer_entry(
         piped: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         text = source.replace(RAW, f"{url}/raw/").replace(GITHUB, f"{url}/repo/")
-        script.write_text(text, encoding="utf-8")
+        _ = script.write_text(text, encoding="utf-8")
         stdin = ""
         if windows and piped:
             # As `& ([scriptblock]::Create((irm ...)))` runs it: no script file.
@@ -157,7 +157,9 @@ def installer_entry(
             command = [shell, str(script), *args]
         return subprocess.run(
             command,
-            env=env | {"FCC_TEST_INSTALLER": str(script)} | (environment or {}),
+            env=env
+            | {"FCC_TEST_INSTALLER": str(script)}
+            | (environment if environment is not None else {}),
             input=stdin,
             capture_output=True,
             text=True,
@@ -179,7 +181,7 @@ def _retry_line(output: str) -> str:
 
 def test_installer_reads_the_toolchain_of_this_fork_by_default(
     installer_entry: InstallerEntry,
-):
+) -> None:
     windows, _, run = installer_entry
     with branch_server() as (url, requests):
         result = run(url)
@@ -201,12 +203,12 @@ def test_installer_reads_the_toolchain_of_this_fork_by_default(
 )
 def test_installer_reads_the_branch_that_fcc_update_reads(
     installer_entry: InstallerEntry, repo: str, branch: str
-):
+) -> None:
     windows, _, run = installer_entry
     # fcc-update's own reading of the same values; empty means its default.
-    expected_repo = validate_update_repo(repo) if repo.strip() else DEFAULT_REPO
+    expected_repo = validate_update_repo(repo) if repo.strip() != "" else DEFAULT_REPO
     expected_branch = (
-        validate_update_branch(branch) if branch.strip() else DEFAULT_BRANCH
+        validate_update_branch(branch) if branch.strip() != "" else DEFAULT_BRANCH
     )
     with branch_server() as (url, requests):
         result = run(
@@ -239,15 +241,15 @@ def test_installer_reads_the_branch_that_fcc_update_reads(
 @pytest.mark.parametrize("dry_run", [False, True])
 def test_installer_rejects_a_source_before_any_download(
     installer_entry: InstallerEntry, name: str, value: str, dry_run: bool
-):
+) -> None:
     windows, _, run = installer_entry
     # fcc-update refuses the same values.
     if name == "FCC_UPDATE_REPO":
         with pytest.raises(ValueError):
-            validate_update_repo(value)
+            _ = validate_update_repo(value)
     elif name == "FCC_UPDATE_BRANCH":
         with pytest.raises(ValueError):
-            validate_update_branch(value)
+            _ = validate_update_branch(value)
     args = (["-DryRun"] if windows else ["--dry-run"]) if dry_run else []
     with branch_server() as (url, requests):
         result = run(url, *args, environment={name: value})
@@ -258,7 +260,7 @@ def test_installer_rejects_a_source_before_any_download(
     assert "toolchain:" not in result.stdout
 
 
-def test_dry_run_downloads_nothing(installer_entry: InstallerEntry):
+def test_dry_run_downloads_nothing(installer_entry: InstallerEntry) -> None:
     windows, _, run = installer_entry
     with branch_server() as (url, requests):
         result = run(url, "-DryRun" if windows else "--dry-run")
@@ -280,7 +282,7 @@ def test_dry_run_downloads_nothing(installer_entry: InstallerEntry):
 )
 def test_unreadable_toolchain_names_the_branch_and_its_retry(
     installer_entry: InstallerEntry, metadata: str, status: int
-):
+) -> None:
     windows, _, run = installer_entry
     source = {"FCC_UPDATE_REPO": "someone/fcc-fork", "FCC_UPDATE_BRANCH": "dev"}
     option = "-VoiceLocal" if windows else "--voice-local"
@@ -306,7 +308,7 @@ def test_unreadable_toolchain_names_the_branch_and_its_retry(
     assert _retry_line(output) == expected
 
 
-def test_a_saved_installer_retries_itself(installer_entry: InstallerEntry):
+def test_a_saved_installer_retries_itself(installer_entry: InstallerEntry) -> None:
     windows, script, run = installer_entry
     with branch_server(status=503) as (url, requests):
         result = run(url)
@@ -317,7 +319,7 @@ def test_a_saved_installer_retries_itself(installer_entry: InstallerEntry):
     path = str(script)
     if windows:
         # Format-Argument quotes only what needs quoting.
-        if not re.fullmatch(r"[A-Za-z0-9_./:@%+=,\[\]\\-]+", path):
+        if re.fullmatch(r"[A-Za-z0-9_./:@%+=,\[\]\\-]+", path) is None:
             path = "'" + path.replace("'", "''") + "'"
         expected = f"& {path}"
     else:

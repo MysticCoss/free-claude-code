@@ -41,6 +41,7 @@ from free_claude_code.config.paths import (
 )
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.json_types import JsonObject, load_json_value
+from free_claude_code.core.text import text_or
 from free_claude_code.core.updates import (
     build_archive_url,
     is_newer_version,
@@ -97,13 +98,13 @@ def _load_json(path: Path) -> JsonObject:
 def _write_json(path: Path, payload: JsonObject) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp")
-    tmp.write_text(json.dumps(payload), encoding="utf-8")
+    _ = tmp.write_text(json.dumps(payload), encoding="utf-8")
     os.replace(tmp, path)
 
 
 def _str_field(payload: JsonObject, key: str) -> str | None:
     value = payload.get(key)
-    return value if isinstance(value, str) and value else None
+    return value if isinstance(value, str) and value != "" else None
 
 
 def _num_field(payload: JsonObject, key: str) -> float | None:
@@ -122,7 +123,7 @@ async def _fetch_text(url: str) -> str:
         timeout=_GUARDIAN_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
         response = await client.get(url)
-        response.raise_for_status()
+        _ = response.raise_for_status()
         return response.text
 
 
@@ -133,7 +134,7 @@ def default_spawn(cmd: list[str]) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("ab") as log_file:
         if sys.platform == "win32":
-            subprocess.Popen(
+            _ = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
@@ -142,7 +143,7 @@ def default_spawn(cmd: list[str]) -> None:
                 creationflags=_WIN32_SPAWN_FLAGS,
             )
         else:
-            subprocess.Popen(
+            _ = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=log_file,
@@ -164,12 +165,14 @@ class UpdateService:
         spawn: Callable[[list[str]], None] | None = None,
         environment: Path | None = None,
     ) -> None:
-        self._state_path = state_path or update_state_path()
-        self._progress_path = progress_path or update_progress_path()
-        self._work_dir = work_dir or update_work_dir_path()
-        self._spawn = spawn or default_spawn
+        self._state_path = state_path if state_path is not None else update_state_path()
+        self._progress_path = (
+            progress_path if progress_path is not None else update_progress_path()
+        )
+        self._work_dir = work_dir if work_dir is not None else update_work_dir_path()
+        self._spawn = spawn if spawn is not None else default_spawn
         # The environment that uv tool install made for this FCC.
-        self._environment = environment or Path(sys.prefix)
+        self._environment = environment if environment is not None else Path(sys.prefix)
 
     def snapshot(self, settings: Settings) -> JsonObject:
         """Return the Admin-facing update state without touching the network."""
@@ -179,7 +182,7 @@ class UpdateService:
         state = _load_json(self._state_path)
         progress = _load_json(self._progress_path)
         remote = _str_field(state, "remote_version")
-        stage = _str_field(progress, "stage") or "idle"
+        stage = text_or(_str_field(progress, "stage"), "idle")
         in_progress = stage in ACTIVE_STAGES and not self._progress_stale(progress)
         if stage in ACTIVE_STAGES and not in_progress:
             stage = "idle"
@@ -188,8 +191,8 @@ class UpdateService:
             "capable": capable,
             "current_version": current,
             "latest_version": remote if capable else None,
-            "update_available": bool(
-                capable and remote and is_newer_version(remote, current)
+            "update_available": (
+                capable and remote is not None and is_newer_version(remote, current)
             ),
             "repo": settings.fcc_update_repo,
             "branch": settings.fcc_update_branch,
@@ -197,7 +200,9 @@ class UpdateService:
             "poll_hours": settings.fcc_update_poll_hours,
             "stage": stage,
             "in_progress": in_progress,
-            "message": (_str_field(progress, "message") or "") if in_progress else "",
+            "message": (
+                text_or(_str_field(progress, "message"), "") if in_progress else ""
+            ),
             "last_check": _num_field(state, "checked_ts"),
             "check_error": _str_field(state, "check_error"),
             "last_error": _str_field(progress, "error") if failed else None,
@@ -215,8 +220,10 @@ class UpdateService:
         if update_capable(current):
             state = _load_json(self._state_path)
             cached_remote = _str_field(state, "remote_version")
-            checked_ts = _num_field(state, "checked_ts") or 0.0
-            fresh = time.time() - checked_ts < CHECK_TTL_SECONDS
+            checked_ts = _num_field(state, "checked_ts")
+            fresh = (
+                checked_ts is not None and time.time() - checked_ts < CHECK_TTL_SECONDS
+            )
             if not force and cached_remote is not None and fresh:
                 return self.snapshot(settings)
             url = raw_pyproject_url(
@@ -261,17 +268,17 @@ class UpdateService:
                 "checkout. Reinstall with scripts/install.ps1 or install.sh."
             )
         snapshot = self.snapshot(settings)
-        if snapshot["in_progress"]:
+        if snapshot["in_progress"] is True:
             raise UpdateInProgressError("An update is already running.")
         if checked is None:
             checked = await self.check(settings, force=True)
         check_error = checked.get("check_error")
         remote = checked.get("latest_version")
-        if isinstance(check_error, str) and check_error:
+        if isinstance(check_error, str) and check_error != "":
             raise UpdateCheckFailedError(check_error)
         if not isinstance(remote, str):
             raise UpdateCheckFailedError("The update source version is unknown.")
-        if not checked.get("update_available"):
+        if checked.get("update_available") is not True:
             return {
                 "scheduled": False,
                 "from_version": current,
@@ -337,16 +344,16 @@ class UpdateService:
                 "fcc-update is disabled when FCC runs from a source checkout. "
                 "Reinstall with scripts/install.ps1 or install.sh."
             )
-        if self.snapshot(settings)["in_progress"]:
+        if self.snapshot(settings)["in_progress"] is True:
             raise UpdateInProgressError("An update is already running.")
         checked = await self.check(settings, force=True)
         check_error = checked.get("check_error")
         remote = checked.get("latest_version")
-        if isinstance(check_error, str) and check_error:
+        if isinstance(check_error, str) and check_error != "":
             raise UpdateCheckFailedError(check_error)
         if not isinstance(remote, str):
             raise UpdateCheckFailedError("The update source version is unknown.")
-        if not checked.get("update_available"):
+        if checked.get("update_available") is not True:
             return checked, False
         self._prepare_work_dir()
         script = self._install_guardian_script()
@@ -373,7 +380,7 @@ class UpdateService:
         """Check and schedule when due; True when the process must stop now."""
 
         checked = await self.check(settings)
-        if not checked.get("update_available"):
+        if checked.get("update_available") is not True:
             return False
         try:
             result = await self.apply(settings, checked=checked)
@@ -401,10 +408,10 @@ class UpdateService:
         )
         source = Path(__file__).with_name(name)
         target = self._work_dir / name
-        shutil.copyfile(source, target)
+        _ = shutil.copyfile(source, target)
         if sys.platform != "win32":
             target.chmod(0o755)
-        shutil.copyfile(
+        _ = shutil.copyfile(
             Path(__file__).with_name(_STARTUP_CHECK), self._work_dir / _STARTUP_CHECK
         )
         return target
@@ -429,7 +436,7 @@ class UpdateService:
             encoded = base64.b64encode(
                 f"{invocation}; exit $LASTEXITCODE".encode("utf-16-le")
             ).decode("ascii")
-            launcher.write_text(
+            _ = launcher.write_text(
                 "@echo off\r\n"
                 "powershell -NoProfile -ExecutionPolicy Bypass "
                 f"-EncodedCommand {encoded}\r\n"
@@ -438,7 +445,7 @@ class UpdateService:
                 newline="",
             )
         else:
-            launcher.write_text(
+            _ = launcher.write_text(
                 f"#!/bin/sh\nexec {shlex.join(command)}\n",
                 encoding="utf-8",
                 newline="",
@@ -478,7 +485,7 @@ class UpdateService:
         for found in distributions(name="torch"):
             location = Path(str(found.locate_file(""))).resolve()
             if location.is_relative_to(environment):
-                return torch_backend(found.version) or ""
+                return text_or(torch_backend(found.version), "")
         return ""
 
     def _guardian_command(
@@ -524,9 +531,9 @@ class UpdateService:
                 os.getcwd(),
             ]
             # PowerShell refuses an empty value for a parameter: name only these.
-            if extras:
+            if extras != "":
                 command += ["-Extras", extras]
-            if backend:
+            if backend != "":
                 command += ["-TorchBackend", backend]
             return command
         command = [
@@ -541,7 +548,7 @@ class UpdateService:
             python_version,
             os.getcwd(),
         ]
-        if extras or backend:
+        if extras != "" or backend != "":
             # After the two time limits, which keep their defaults.
             command += ["", "", extras, backend]
         return command

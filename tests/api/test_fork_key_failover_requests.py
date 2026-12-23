@@ -172,7 +172,7 @@ def test_a_request_failure_on_the_last_model_reaches_the_client(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wire: str
 ) -> None:
     # Skipped alternate keys must not turn the failure into an empty success.
-    _serve(monkeypatch, tmp_path, 400)
+    _ = _serve(monkeypatch, tmp_path, 400)
 
     result = _post(_settings(), wire)
 

@@ -160,10 +160,10 @@ def test_server_startup_repairs_invalid_managed_provider_proxy(
     invalid_proxy = "invalid://user:leaked-secret@proxy.example:8080"
     managed = managed_env_path()
     managed.parent.mkdir(parents=True)
-    managed.write_text(
+    _ = managed.write_text(
         "\n".join(
             (
-                "FCC_CONFIG_SCHEMA=2",
+                "FCC_CONFIG_SCHEMA=3",
                 "MODEL=nvidia_nim/test-model",
                 f"OPENAI_PROXY={invalid_proxy}",
                 "",
@@ -273,8 +273,8 @@ def test_load_server_settings_leaves_process_owned_invalid_proxy_explicit(
     monkeypatch.setenv("OPENAI_PROXY", process_proxy)
     managed = managed_env_path()
     managed.parent.mkdir(parents=True)
-    managed.write_text(
-        "FCC_CONFIG_SCHEMA=2\nOPENAI_PROXY=invalid://managed-proxy\n",
+    _ = managed.write_text(
+        "FCC_CONFIG_SCHEMA=3\nOPENAI_PROXY=invalid://managed-proxy\n",
         encoding="utf-8",
     )
     baseline = managed.read_bytes()
@@ -322,7 +322,7 @@ def test_serve_supervisor_restarts_when_app_requests_restart() -> None:
         restart_callback: Callable[[], None],
         *,
         process_stop_callback: Callable[[], None] | None = None,
-    ):
+    ) -> FakeApp:
         restart_callbacks.append(restart_callback)
         app = FakeApp(runtime=FakeRuntime(instance_id=f"instance-{len(apps)}"))
         apps.append(app)
@@ -343,14 +343,14 @@ def test_serve_supervisor_restarts_when_app_requests_restart() -> None:
             self.should_exit = False
             servers.append(self)
 
-        def run(self, sockets: object = None):
+        def run(self, sockets: object = None) -> None:
             self.on_started()
             if len(servers) == 1:
                 restart_callbacks[-1]()
                 assert self.should_exit is True
                 self.config.app.runtime.is_closed = True
 
-    def fake_config(app: FakeApp, **kwargs: object):
+    def fake_config(app: FakeApp, **kwargs: object) -> FakeConfig:
         return FakeConfig(app)
 
     with (
@@ -388,7 +388,7 @@ def test_serve_supervisor_refuses_restart_after_incomplete_shutdown() -> None:
         restart_callback: Callable[[], None],
         *,
         process_stop_callback: Callable[[], None] | None = None,
-    ):
+    ) -> SimpleNamespace:
         restart_callbacks.append(restart_callback)
         return SimpleNamespace(
             runtime=SimpleNamespace(
@@ -415,12 +415,12 @@ def test_serve_supervisor_refuses_restart_after_incomplete_shutdown() -> None:
             self.should_exit = False
             servers.append(self)
 
-        def run(self, sockets: object = None):
+        def run(self, sockets: object = None) -> None:
             self.on_started()
             restart_callbacks[-1]()
             assert self.should_exit is True
 
-    def fake_config(app: SimpleNamespace, **kwargs: object):
+    def fake_config(app: SimpleNamespace, **kwargs: object) -> SimpleNamespace:
         return SimpleNamespace(app=app, kwargs=kwargs)
 
     with (

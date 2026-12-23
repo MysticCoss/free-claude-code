@@ -2,7 +2,6 @@
 
 import re
 import secrets
-from collections.abc import Sequence
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from loguru import logger
@@ -10,6 +9,7 @@ from loguru import logger
 from free_claude_code.application.errors import UnknownProviderError
 from free_claude_code.application.ports import ProviderPort, RequestRuntimeLease
 from free_claude_code.config.settings import Settings
+from free_claude_code.core.json_types import is_wire_sequence
 
 from .ports import ApiServices
 
@@ -49,15 +49,17 @@ def is_claude_desktop_request(request: Request, settings: Settings) -> bool:
     port, so there the accepting socket (uvicorn's ``scope["server"]``, never
     the client-controlled Host header) marks a request as desktop-served.
     """
-    if _CLAUDE_DESKTOP_USER_AGENT.search(request.headers.get("user-agent", "")):
+    if (
+        _CLAUDE_DESKTOP_USER_AGENT.search(request.headers.get("user-agent", ""))
+        is not None
+    ):
         return True
     if not settings.enable_claude_desktop_3p:
         return False
     server: object = request.scope.get("server")
-    if not isinstance(server, Sequence) or len(server) < 2:
+    if not is_wire_sequence(server) or len(server) < 2:
         return False
-    port: object = server[1]
-    return port == settings.claude_desktop_port
+    return server[1] == settings.claude_desktop_port
 
 
 async def resolve_provider(
@@ -91,7 +93,7 @@ def require_proxy_auth(
         return
 
     authorization = request.headers.get("authorization")
-    if not authorization:
+    if authorization in (None, ""):
         raise HTTPException(
             status_code=401,
             detail="Missing proxy authentication token",
@@ -163,7 +165,7 @@ def require_gemini_proxy_auth(
     if credential is None:
         credential = request.headers.get("x-goog-api-key")
     if credential is None:
-        credential = keys[0] if keys else None
+        credential = keys[0] if len(keys) > 0 else None
     if credential is None:
         raise HTTPException(
             status_code=401, detail="Missing proxy authentication token"

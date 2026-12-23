@@ -37,7 +37,7 @@ def _exercise_server_logging(
         settings: Settings,
         restart_callback: object,
         process_stop_callback: object = None,
-    ):
+    ) -> SimpleNamespace:
         instances.append(f"instance-{len(instances) + 1}")
         configure_logging(path, level=settings.log_level)
         runtime = MagicMock(
@@ -50,12 +50,12 @@ def _exercise_server_logging(
             begin_shutdown=lambda: None,
             close=AsyncMock(return_value=True),
         )
-        runtime.http_started.side_effect = lambda: ApplicationRuntime.http_started(
-            runtime
+        runtime.http_started = MagicMock(
+            side_effect=lambda: ApplicationRuntime.http_started(runtime)
         )
         return SimpleNamespace(runtime=runtime)
 
-    def run(server: RuntimeServer, sockets: object):
+    def run(server: RuntimeServer, sockets: object) -> None:
         server._on_started()
         logging.getLogger("uvicorn.access").info(
             '%s - "%s %s HTTP/%s" %d',
@@ -80,11 +80,11 @@ def _exercise_server_logging(
     ):
         supervisor = ServerSupervisor(console_logging=console)
         for _ in range(2):
-            supervisor._run_bound(
+            _ = supervisor._run_bound(
                 settings, [], open_admin_browser=False, restart_generation=0
             )
     logger.warning("outside server run")
-    logger.complete()
+    _ = logger.complete()
     assert baseline == uvicorn.config.LOGGING_CONFIG
 
 

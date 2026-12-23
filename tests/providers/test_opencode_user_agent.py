@@ -9,7 +9,7 @@ from free_claude_code.providers.opencode import user_agent as ua
 
 
 @pytest.fixture(autouse=True)
-def _stale_version_cache(monkeypatch: pytest.MonkeyPatch):
+def _stale_version_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ua, "_version", ua.FALLBACK_VERSION)
     # Seed a guaranteed-stale stamp, not 0.0: time.monotonic() counts from
     # boot, so on machines with less uptime than _TTL_S (every CI runner)
@@ -115,7 +115,7 @@ async def test_github_failure_falls_back_to_npm(
 async def test_both_sources_fail_keep_version_and_stamp_ttl(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _patch_fetch(monkeypatch, github=RuntimeError("down"), npm=None)
+    _ = _patch_fetch(monkeypatch, github=RuntimeError("down"), npm=None)
     assert await ua.ensure_opencode_version() == ua.FALLBACK_VERSION
     assert ua._refreshed_at > 0.0
     assert await ua.ensure_opencode_version() == ua.FALLBACK_VERSION

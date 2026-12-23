@@ -78,7 +78,7 @@ def _munge_desktop_word(word: str) -> str:
     suffix (never a separator, never emitted otherwise) keeps the codec
     injective.
     """
-    if not word:
+    if word == "":
         return word
     if len(word) < 2:
         return f"{word}+"
@@ -87,7 +87,7 @@ def _munge_desktop_word(word: str) -> str:
 
 def _unmunge_desktop_word(word: str) -> str:
     """Invert :func:`_munge_desktop_word`, rejecting anything it never emits."""
-    if not word:
+    if word == "":
         return word
     if len(word) < 2:
         raise ValueError("Invalid Desktop model ID")
@@ -127,7 +127,7 @@ def unmunge_desktop_ref(munged_ref: str) -> str:
             for index, part in enumerate(_DESKTOP_WORD_PATTERN.split(munged_ref))
         )
         encoded = munge_desktop_ref(ref)
-    if not munged_ref or encoded != munged_ref:
+    if munged_ref == "" or encoded != munged_ref:
         raise ValueError("Invalid Desktop model ID")
     return ref
 
@@ -140,7 +140,7 @@ def desktop_model_id(provider_model_ref: str, *, no_thinking: bool = False) -> s
     """
     prefix = DESKTOP_NO_THINKING_PREFIX if no_thinking else DESKTOP_MODEL_PREFIX
     ref = munge_desktop_ref(provider_model_ref)
-    if ref.startswith("-") or _DESKTOP_VENDOR_PATTERN.search(ref.lower()):
+    if ref.startswith("-") or _DESKTOP_VENDOR_PATTERN.search(ref.lower()) is not None:
         ref = _spell_out_desktop_ref(provider_model_ref)
     return f"{prefix}/{ref}"
 
@@ -165,7 +165,7 @@ def no_thinking_gateway_model_id(provider_model_ref: str) -> str:
 def decode_gateway_model_id(model_name: str) -> DecodedGatewayModelId | None:
     """Decode a model id advertised by this gateway, if it is one."""
     prefix, separator, remainder = model_name.partition("/")
-    if not separator:
+    if separator == "":
         if prefix in {DESKTOP_MODEL_PREFIX, DESKTOP_NO_THINKING_PREFIX}:
             raise ValueError("Invalid Desktop model ID")
         return None
@@ -178,7 +178,7 @@ def decode_gateway_model_id(model_name: str) -> DecodedGatewayModelId | None:
         # ever strips a genuine Desktop-appended suffix.
         decoded = unmunge_desktop_ref(remainder.removesuffix("[1m]"))
         provider_id, separator, provider_model = decoded.partition("/")
-        if not provider_id or not separator or not provider_model:
+        if provider_id == "" or separator == "" or provider_model == "":
             raise ValueError("Invalid Desktop model ID")
         return DecodedGatewayModelId(
             provider_id, provider_model, prefix == DESKTOP_NO_THINKING_PREFIX
@@ -191,7 +191,7 @@ def decode_gateway_model_id(model_name: str) -> DecodedGatewayModelId | None:
         return None
 
     provider_id, provider_separator, provider_model = remainder.partition("/")
-    if not provider_separator or not provider_model:
+    if provider_separator == "" or provider_model == "":
         return None
 
     return DecodedGatewayModelId(

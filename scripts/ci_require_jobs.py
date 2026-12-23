@@ -13,8 +13,9 @@ runner and ran no step. A macOS job that ran and failed still fails the check.
 
 import json
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TypeGuard
 
 _UNACQUIRED_CONCLUSIONS = frozenset({"cancelled", "failure"})
 _PASSING_CONCLUSIONS = frozenset({"success", "skipped"})
@@ -39,6 +40,14 @@ class Job:
         )
 
 
+def _is_object(value: object) -> TypeGuard[Mapping[object, object]]:
+    return isinstance(value, dict)
+
+
+def _is_array(value: object) -> TypeGuard[Sequence[object]]:
+    return isinstance(value, list)
+
+
 def _documents(text: str) -> Iterator[object]:
     decoder = json.JSONDecoder()
     index = 0
@@ -56,10 +65,10 @@ def parse_jobs(text: str) -> list[Job]:
     """Read every job from concatenated "list jobs" response pages."""
     jobs: list[Job] = []
     for page in _documents(text):
-        if not isinstance(page, dict) or not isinstance(page.get("jobs"), list):
+        if not _is_object(page) or not _is_array(listed := page.get("jobs")):
             raise ValueError("expected a GitHub list-jobs response")
-        for raw in page["jobs"]:
-            if not isinstance(raw, dict) or not isinstance(raw.get("name"), str):
+        for raw in listed:
+            if not _is_object(raw) or not isinstance(name := raw.get("name"), str):
                 raise ValueError("expected a job object with a name")
             labels = raw.get("labels")
             steps = raw.get("steps")
@@ -67,15 +76,15 @@ def parse_jobs(text: str) -> list[Job]:
             runner_id = raw.get("runner_id")
             jobs.append(
                 Job(
-                    name=raw["name"],
+                    name=name,
                     conclusion=conclusion if isinstance(conclusion, str) else None,
                     labels=tuple(
                         label
-                        for label in (labels if isinstance(labels, list) else [])
+                        for label in (labels if _is_array(labels) else ())
                         if isinstance(label, str)
                     ),
                     runner_id=runner_id if isinstance(runner_id, int) else 0,
-                    steps=len(steps) if isinstance(steps, list) else 0,
+                    steps=len(steps) if _is_array(steps) else 0,
                 )
             )
     return jobs
@@ -84,7 +93,7 @@ def parse_jobs(text: str) -> list[Job]:
 def judge(jobs: list[Job], prefix: str) -> tuple[bool, list[str]]:
     """Return whether the prefixed jobs pass, with one report line per job."""
     selected = [job for job in jobs if job.name.startswith(prefix)]
-    if not selected:
+    if len(selected) == 0:
         return False, [f"::error::No job name starts with {prefix!r}"]
     lines: list[str] = []
     failed = 0
@@ -97,8 +106,9 @@ def judge(jobs: list[Job], prefix: str) -> tuple[bool, list[str]]:
             lines.append(f"{job.conclusion}: {job.name}")
         else:
             failed += 1
-            lines.append(f"::error::{job.name}: {job.conclusion or 'not finished'}")
-    if failed:
+            outcome = job.conclusion if job.conclusion is not None else "not finished"
+            lines.append(f"::error::{job.name}: {outcome}")
+    if failed != 0:
         return False, lines
     if not any(job.conclusion == "success" for job in selected):
         return False, [*lines, f"::error::No job starting with {prefix!r} succeeded"]

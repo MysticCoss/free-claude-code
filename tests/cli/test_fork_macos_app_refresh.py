@@ -64,8 +64,10 @@ def make_app(
     app = home / "Applications/Free Claude Code.app"
     (app / "Contents/MacOS").mkdir(parents=True)
     (app / "Contents/Resources").mkdir()
-    (app / "Contents/MacOS/fcc-desktop").write_bytes(executable)
-    (app / "Contents/Resources" / macos_app.OWNER_FILE).write_text(macos_app.BUNDLE_ID)
+    _ = (app / "Contents/MacOS/fcc-desktop").write_bytes(executable)
+    _ = (app / "Contents/Resources" / macos_app.OWNER_FILE).write_text(
+        macos_app.BUNDLE_ID
+    )
     if runtime is not None:
         with (app / "Contents/Resources/runtime.plist").open("wb") as stream:
             plistlib.dump(runtime, stream)
@@ -91,7 +93,7 @@ def test_a_script_is_kept(home: Path) -> None:
     app = make_app(home, executable=b"#!/bin/sh\nexec fcc-desktop\n")
     # Where the installer of the time put it.
     marker = app / "Contents/Resources" / macos_app.OWNER_FILE
-    marker.rename(app / "Contents" / macos_app.OWNER_FILE)
+    _ = marker.rename(app / "Contents" / macos_app.OWNER_FILE)
     assert_kept(app)
 
 
@@ -112,7 +114,7 @@ def test_a_native_app_outlives_a_patch_release_of_python(
 def test_the_app_of_another_installation_is_kept(home: Path, tmp_path: Path) -> None:
     other = tmp_path / "other venv/bin/python"
     other.parent.mkdir(parents=True)
-    other.write_bytes(b"python")
+    _ = other.write_bytes(b"python")
     assert_kept(
         make_app(home, settings(PythonExecutable=str(other), PythonVersion="3.1.1"))
     )
@@ -139,7 +141,7 @@ def test_an_app_that_cannot_start_fcc_becomes_a_script(
 ) -> None:
     app = make_app(home, None if isinstance(runtime, bytes) else runtime)
     if isinstance(runtime, bytes):
-        (app / "Contents/Resources/runtime.plist").write_bytes(runtime)
+        _ = (app / "Contents/Resources/runtime.plist").write_bytes(runtime)
 
     macos_app_refresh.refresh()
 
@@ -156,7 +158,8 @@ def test_an_app_that_cannot_start_fcc_becomes_a_script(
     assert str(command) in text
     info: dict[str, object] = plistlib.loads(files["Contents/Info.plist"])
     assert info["CFBundleIdentifier"] == macos_app.BUNDLE_ID
-    assert info["LSUIElement"] and info["LSMultipleInstancesProhibited"]
+    assert info["LSUIElement"] is True
+    assert info["LSMultipleInstancesProhibited"] is True
     assert files["Contents/Resources/AppIcon.icns"] == app_icon_bytes(".icns")
     assert macos_app.is_owned(app)
     assert not (home / "Desktop").exists()
@@ -171,7 +174,7 @@ def test_a_packaged_native_launcher_is_preferred(
     app = make_app(home, settings(**OTHER_SERIES))
     template = tmp_path / "package/assets/macos/fcc-desktop-arm64"
     template.parent.mkdir(parents=True)
-    template.write_bytes(b"native")
+    _ = template.write_bytes(b"native")
     installed: list[bool] = []
 
     def install(*, desktop_link: bool = True) -> None:
@@ -194,7 +197,7 @@ def test_only_an_app_of_fcc_is_touched(home: Path, owned: bool | None) -> None:
     app = home / "Applications/Free Claude Code.app"
     if owned is False:
         app.mkdir(parents=True)
-        (app / "other").write_text("someone else's")
+        _ = (app / "other").write_text("someone else's")
     with pytest.raises(ValueError, match="No app managed"):
         macos_app_refresh.refresh()
     assert owned is None or contents(app) == {"other": b"someone else's"}
@@ -253,7 +256,7 @@ def test_the_script_starts_the_installed_command(
     binary = tmp_path / "venv's 日本語 dir/bin"
     binary.mkdir(parents=True)
     command = binary / "fcc-desktop"
-    command.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n', encoding="utf-8")
+    _ = command.write_text('#!/bin/sh\nprintf "%s\\n" "$0" "$@"\n', encoding="utf-8")
     command.chmod(0o755)
     app = make_app(home, settings(**OTHER_SERIES))
     monkeypatch.setattr(macos_app_refresh.sys, "executable", str(binary / "python"))
@@ -281,7 +284,7 @@ def test_a_python_library_is_asked_for_its_version(tmp_path: Path) -> None:
     )
     assert macos_app_refresh._library_version(tmp_path / "missing.dylib") is None
     broken = tmp_path / "broken.dylib"
-    broken.write_bytes(b"not a library")
+    _ = broken.write_bytes(b"not a library")
     assert macos_app_refresh._library_version(broken) is None
     if library.suffix == ".a" or not library.is_file():
         pytest.skip("this Python has no shared library")

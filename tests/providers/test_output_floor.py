@@ -41,7 +41,7 @@ class _BadRequest(Exception):
 # --------------------------------------------------------------------------- #
 
 
-def test_parse_floor_from_observed_message():
+def test_parse_floor_from_observed_message() -> None:
     error = _BadRequest(
         "Upstream request failed: [invalid_request_error] `max_output_tokens` "
         "The number must be `>= 16`.",
@@ -71,7 +71,7 @@ def test_parse_floor_various_phrasings(message: str, expected: int) -> None:
     assert parse_output_token_floor(_BadRequest(message)) == expected
 
 
-def test_parse_floor_reads_structured_param_scope():
+def test_parse_floor_reads_structured_param_scope() -> None:
     error = _BadRequest(
         "invalid request",
         body={"param": "max_output_tokens", "message": ">= 16"},
@@ -79,7 +79,7 @@ def test_parse_floor_reads_structured_param_scope():
     assert parse_output_token_floor(error) == 16
 
 
-def test_parse_floor_selects_matching_parameter_from_structured_error_list():
+def test_parse_floor_selects_matching_parameter_from_structured_error_list() -> None:
     error = _BadRequest(
         "invalid request",
         body={
@@ -95,7 +95,7 @@ def test_parse_floor_selects_matching_parameter_from_structured_error_list():
     assert parse_output_token_floor(error) == 16
 
 
-def test_parse_floor_respects_structured_non_output_parameter():
+def test_parse_floor_respects_structured_non_output_parameter() -> None:
     error = _BadRequest(
         "invalid request",
         body={
@@ -106,7 +106,7 @@ def test_parse_floor_respects_structured_non_output_parameter():
     assert parse_output_token_floor(error) is None
 
 
-def test_parse_floor_ignores_text_outside_structured_error_schema():
+def test_parse_floor_ignores_text_outside_structured_error_schema() -> None:
     error = _BadRequest(
         "invalid request",
         body={"request": {"message": "max_output_tokens must be >= 16"}},
@@ -114,17 +114,17 @@ def test_parse_floor_ignores_text_outside_structured_error_schema():
     assert parse_output_token_floor(error) is None
 
 
-def test_parse_floor_ignores_non_400():
+def test_parse_floor_ignores_non_400() -> None:
     error = _BadRequest("max_output_tokens must be >= 16")
     error.status_code = 429
     assert parse_output_token_floor(error) is None
 
 
-def test_parse_floor_ignores_unrelated_400():
+def test_parse_floor_ignores_unrelated_400() -> None:
     assert parse_output_token_floor(_BadRequest("temperature must be <= 2")) is None
 
 
-def test_parse_floor_returns_none_without_number():
+def test_parse_floor_returns_none_without_number() -> None:
     assert (
         parse_output_token_floor(
             _BadRequest("max_output_tokens is smaller than allowed")
@@ -133,40 +133,40 @@ def test_parse_floor_returns_none_without_number():
     )
 
 
-def test_parse_floor_does_not_bind_cap_comparators():
+def test_parse_floor_does_not_bind_cap_comparators() -> None:
     assert (
         parse_output_token_floor(_BadRequest("max_output_tokens must be <= 4096"))
         is None
     )
 
 
-def test_raise_increases_max_output_tokens():
+def test_raise_increases_max_output_tokens() -> None:
     assert raise_output_tokens({"max_output_tokens": 8}, 16) == {
         "max_output_tokens": 16
     }
 
 
-def test_raise_increases_chat_fields():
+def test_raise_increases_chat_fields() -> None:
     assert raise_output_tokens({"max_tokens": 4}, 16) == {"max_tokens": 16}
     assert raise_output_tokens({"max_completion_tokens": 1}, 16) == {
         "max_completion_tokens": 16
     }
 
 
-def test_raise_noop_when_at_floor_returns_none():
+def test_raise_noop_when_at_floor_returns_none() -> None:
     assert raise_output_tokens({"max_output_tokens": 16}, 16) is None
     assert raise_output_tokens({"max_output_tokens": 64}, 16) is None
 
 
-def test_raise_does_not_mutate_input():
-    body = {"max_output_tokens": 8, "model": "m"}
+def test_raise_does_not_mutate_input() -> None:
+    body: JsonObject = {"max_output_tokens": 8, "model": "m"}
     raised = raise_output_tokens(body, 16)
     assert body["max_output_tokens"] == 8
     assert raised is not None
     assert raised["max_output_tokens"] == 16
 
 
-def test_raise_ignores_bool_values():
+def test_raise_ignores_bool_values() -> None:
     assert raise_output_tokens({"max_output_tokens": True}, 16) is None
 
 
@@ -217,7 +217,7 @@ def _completed_sse() -> str:
 
 
 @pytest.mark.asyncio
-async def test_responses_transport_raises_to_floor_and_retries():
+async def test_responses_transport_raises_to_floor_and_retries() -> None:
     bodies: list[JsonObject] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:
@@ -274,7 +274,7 @@ async def test_responses_transport_raises_to_floor_and_retries():
 
 
 @pytest.mark.asyncio
-async def test_responses_transport_does_not_retry_compliant_body_twice():
+async def test_responses_transport_does_not_retry_compliant_body_twice() -> None:
     bodies: list[JsonObject] = []
 
     def handler(request: httpx2.Request) -> httpx2.Response:

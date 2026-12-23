@@ -198,7 +198,7 @@ def _chat_messages(
     prefix: str,
 ) -> list[JsonObject]:
     updated = list(messages)
-    if updated and updated[0].get("role") == "system":
+    if len(updated) > 0 and updated[0].get("role") == "system":
         first = dict(updated[0])
         content = first.get("content")
         if isinstance(content, str):
@@ -225,7 +225,7 @@ def _gemini_system(request: GeminiRequest, prefix: str) -> Content:
 
 
 def _joined(prefix: str, existing: str | None) -> str:
-    return prefix if not existing else prefix + existing
+    return prefix if existing in (None, "") else prefix + existing
 
 
 def session_id_is_fresh(session_id: str, *, max_age_s: float = _SESSION_TTL_S) -> bool:

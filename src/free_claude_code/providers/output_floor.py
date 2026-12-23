@@ -14,11 +14,11 @@ an upstream maximum).
 """
 
 import re
-from typing import Any
+from collections.abc import Mapping, Sequence
 
 import openai
 
-from free_claude_code.core.json_types import JsonObject, JsonValue
+from free_claude_code.core.json_types import JsonObject, is_wire_dict, is_wire_list
 from free_claude_code.providers.request_correction import (
     CorrectionStep,
     Proposal,
@@ -74,17 +74,19 @@ def _normalized_output_field(value: object) -> str | None:
     return field if field in _OUTPUT_TOKEN_FIELDS else None
 
 
-def _structured_error_texts(body: JsonObject | list[JsonValue]) -> tuple[str, ...]:
+def _structured_error_texts(
+    body: Mapping[object, object] | Sequence[object],
+) -> tuple[str, ...]:
     """Extract messages without discarding their structured parameter scope."""
     texts: list[str] = []
-    pending: list[JsonObject | list[JsonValue]] = [body]
-    while pending:
+    pending: list[Mapping[object, object] | Sequence[object]] = [body]
+    while len(pending) > 0:
         value = pending.pop()
-        if isinstance(value, list):
+        if not isinstance(value, Mapping):
             for item in value:
                 if isinstance(item, str):
                     texts.append(item)
-                elif isinstance(item, (dict, list)):
+                elif is_wire_dict(item) or is_wire_list(item):
                     pending.append(item)
             continue
 
@@ -107,19 +109,19 @@ def _structured_error_texts(body: JsonObject | list[JsonValue]) -> tuple[str, ..
         texts.extend(messages)
         for field in _STRUCTURED_CONTAINER_FIELDS:
             nested = value.get(field)
-            if isinstance(nested, (dict, list)):
+            if is_wire_dict(nested) or is_wire_list(nested):
                 pending.append(nested)
     return tuple(texts)
 
 
 def _error_texts(error: Exception) -> tuple[str, ...]:
     """Keep unstructured text separate from structured validation messages."""
-    body = getattr(error, "body", None)
+    body: object = getattr(error, "body", None)
     if body is None:
         texts = (str(error),)
     elif isinstance(body, str):
         texts = (body,)
-    elif isinstance(body, (dict, list)):
+    elif is_wire_dict(body) or is_wire_list(body):
         # The OpenAI SDK embeds a representation of this body in ``str(error)``.
         # Parsing both would flatten the parameter scopes restored above.
         texts = _structured_error_texts(body)
@@ -131,7 +133,7 @@ def _error_texts(error: Exception) -> tuple[str, ...]:
 def _parse_floor(text: str) -> int | None:
     for pattern in _FIELD_BOUND_FLOOR_PATTERNS:
         match = pattern.search(text)
-        if match:
+        if match is not None:
             floor = int(match.group(1))
             if floor > 0:
                 return floor
@@ -150,13 +152,13 @@ def parse_output_token_floor(error: Exception) -> int | None:
     return None
 
 
-def raise_output_tokens(body: dict[str, Any], floor: int) -> dict[str, Any] | None:
+def raise_output_tokens(body: JsonObject, floor: int) -> JsonObject | None:
     """Return a shallow clone with output-token fields raised to ``floor``.
 
     Returns ``None`` when nothing needs raising (no output field is below the
     floor), so callers can avoid a pointless identical retry.
     """
-    raised: dict[str, Any] | None = None
+    raised: JsonObject | None = None
     for field in _OUTPUT_TOKEN_FIELDS:
         value = body.get(field)
         if isinstance(value, int) and not isinstance(value, bool) and value < floor:

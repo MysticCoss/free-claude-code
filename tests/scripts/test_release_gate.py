@@ -6,11 +6,14 @@ scenarios each kind of change runs, and that the check needs all of them.
 """
 
 import importlib.util
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol, cast
 
 import pytest
 import yaml
+
+from free_claude_code.core.json_types import is_wire_dict, is_wire_list, json_text
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -137,32 +140,40 @@ def test_only_what_installations_get_needs_a_new_version() -> None:
     ]
 
 
+def _table(value: object) -> Mapping[object, object]:
+    assert is_wire_dict(value)
+    return value
+
+
 def test_the_release_gate_check_needs_the_policy_and_every_scenario() -> None:
-    text = (ROOT / ".github/workflows/release-gate.yml").read_text(encoding="utf-8")
-    workflow: object = yaml.safe_load(text)
-    assert isinstance(workflow, dict)
+    path = ROOT / ".github/workflows/release-gate.yml"
+    document: object = yaml.safe_load(path.read_text(encoding="utf-8"))
+    workflow = _table(document)
     # PyYAML reads the YAML 1.1 spelling "on" as a boolean key.
     assert workflow[True] == {"pull_request": {"branches": ["main"]}}
-    jobs = workflow["jobs"]
-    assert jobs["plan"]["name"] == "Fork version policy"
-    e2e = jobs["e2e"]
+    jobs = _table(workflow["jobs"])
+    assert _table(jobs["plan"])["name"] == "Fork version policy"
+    e2e = _table(jobs["e2e"])
     assert e2e["needs"] == "plan"
     assert e2e["if"] == "needs.plan.outputs.run == 'true'"
-    assert e2e["strategy"]["fail-fast"] is False
-    gate = jobs["gate"]
+    assert _table(e2e["strategy"])["fail-fast"] is False
+    gate = _table(jobs["gate"])
     assert gate["name"] == "Release gate"
     assert gate["needs"] == ["plan", "e2e"]
     assert gate["if"] == "always()"
     assert gate["permissions"] == {"contents": "read", "actions": "read"}
-    policy, checkout, scenarios = gate["steps"]
-    check = policy["run"]
+    steps = gate["steps"]
+    assert is_wire_list(steps)
+    policy, checkout, scenarios = map(_table, steps)
+    check = json_text(policy["run"])
     assert 'test "$PLAN" = success' in check
     assert 'if [ "$RUN" != true ]; then test "$E2E" = skipped; fi' in check
     # Every scenario is judged by scripts/ci_require_jobs.py, which does not
     # count a macOS job GitHub never gave a runner.
     for step in (checkout, scenarios):
         assert step["if"] == "needs.plan.outputs.run == 'true'"
-    assert set(checkout["with"]["sparse-checkout"].split()) == {
+    sparse = json_text(_table(checkout["with"])["sparse-checkout"])
+    assert set(sparse.split()) == {
         ".github/actions",
         "scripts",
     }

@@ -211,7 +211,7 @@ def test_platform_assets_are_pinned_per_os_and_arch(
 
     monkeypatch.setattr(bun_transport.platform, "machine", lambda: "riscv64")
     with pytest.raises(ApplicationUnavailableError, match="no pinned Bun build"):
-        bun_transport._asset_for_platform()
+        _ = bun_transport._asset_for_platform()
 
 
 def test_cache_root_honours_the_override(

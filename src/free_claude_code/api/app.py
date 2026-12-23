@@ -2,9 +2,8 @@
 
 import inspect
 from collections.abc import Sequence
-from typing import Any
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, Response
 from fastapi.exception_handlers import (
     http_exception_handler,
     request_validation_exception_handler,
@@ -26,6 +25,7 @@ from free_claude_code.application.errors import ApplicationError
 from free_claude_code.core.anthropic import anthropic_error_payload
 from free_claude_code.core.diagnostics import safe_exception_message
 from free_claude_code.core.gemini import gemini_error_payload
+from free_claude_code.core.json_types import JsonValue
 from free_claude_code.core.openai_responses import openai_error_payload
 from free_claude_code.core.trace import (
     extract_claude_session_id_from_headers,
@@ -58,8 +58,8 @@ def _public_http_error_message(detail: object) -> str:
     return str(detail)
 
 
-def _without_native_telemetry() -> dict[str, Any]:
-    """Return the FastAPI options that keep its own OpenTelemetry instrumentation off.
+def _new_fastapi(title: str, version: str) -> FastAPI:
+    """Create the application with FastAPI's own OpenTelemetry instrumentation off.
 
     FastAPI 0.142 and later instrument every request once they see a configured
     OpenTelemetry provider. FCC exports no telemetry, and an installation that is
@@ -70,24 +70,22 @@ def _without_native_telemetry() -> dict[str, Any]:
     with HTTP 500. The FastAPI release in uv.lock has no telemetry option.
     """
     if "telemetry" not in inspect.signature(FastAPI).parameters:
-        return {}
-    return {
-        "telemetry": {
+        return FastAPI(title=title, version=version)
+    return FastAPI(
+        title=title,
+        version=version,
+        telemetry={
             "tracing": False,
             "metrics": False,
             "logs": False,
             "auto_configure": False,
-        }
-    }
+        },
+    )
 
 
 def create_app(services: ApiServices) -> FastAPI:
     """Create the HTTP adapter around explicitly supplied runtime services."""
-    app = FastAPI(
-        title="Claude Code Proxy",
-        version=package_version(),
-        **_without_native_telemetry(),
-    )
+    app = _new_fastapi("Claude Code Proxy", package_version())
     app.state.services = services
     app.add_middleware(AdminNoStoreMiddleware)
     app.add_middleware(ClientRequestLifetimeMiddleware)
@@ -99,7 +97,9 @@ def create_app(services: ApiServices) -> FastAPI:
     app.include_router(router)
 
     @app.exception_handler(HTTPException)
-    async def public_http_error_handler(request: Request, exc: HTTPException):
+    async def public_http_error_handler(
+        request: Request, exc: HTTPException
+    ) -> Response:
         """Log deliberate HTTP errors, then answer in the selected wire protocol."""
         await log_api_error_forensics(
             request,
@@ -130,7 +130,7 @@ def create_app(services: ApiServices) -> FastAPI:
         return await http_exception_handler(request, exc)
 
     @app.exception_handler(CodeError)
-    async def code_error_handler(request: Request, exc: CodeError):
+    async def code_error_handler(request: Request, exc: CodeError) -> JSONResponse:
         if isinstance(exc, CodeNotFoundError):
             status_code = 404
         elif isinstance(exc, CodeConflictError):
@@ -156,9 +156,11 @@ def create_app(services: ApiServices) -> FastAPI:
         return response
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(request: Request, exc: RequestValidationError):
+    async def validation_error_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
         """Log request shape for 422 debugging without content values."""
-        body: object
+        body: JsonValue
         try:
             body = await request.json()
         except Exception as error:
@@ -218,7 +220,9 @@ def create_app(services: ApiServices) -> FastAPI:
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ApplicationError)
-    async def application_error_handler(request: Request, exc: ApplicationError):
+    async def application_error_handler(
+        request: Request, exc: ApplicationError
+    ) -> JSONResponse:
         """Serialize defensive application failures in the selected wire protocol."""
         await log_api_error_forensics(
             request,
@@ -227,14 +231,15 @@ def create_app(services: ApiServices) -> FastAPI:
             context="Application error",
             status_code=exc.status_code,
         )
+        api = generation_api(request.url.path)
         return ordinary_application_error_response(
             exc,
-            wire_api=generation_api(request.url.path) or "messages",
+            wire_api=api if api is not None else "messages",
             request_id=get_request_id(request),
         )
 
     @app.exception_handler(Exception)
-    async def general_error_handler(request: Request, exc: Exception):
+    async def general_error_handler(request: Request, exc: Exception) -> JSONResponse:
         """Handle general errors and return Anthropic format."""
         request_id = get_request_id(request)
         claude_sid = extract_claude_session_id_from_headers(request.headers)

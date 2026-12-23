@@ -21,7 +21,7 @@ from free_claude_code.core.gateway_model_ids import gateway_model_id
 from free_claude_code.core.json_types import JsonObject, JsonValue
 
 RETIRED = "nvidia_nim/nvidia/nemotron-3-super-120b-a12b"
-REPLACEMENT = "nvidia_nim/nvidia/nemotron-3-ultra-550b-a55b"
+REPLACEMENT = "nvidia_nim/nvidia/nemotron-3.5-super-vl-120b-a12b"
 
 
 def _settings(**values: object) -> Settings:
@@ -174,4 +174,4 @@ def test_1m_model_list_is_trimmed_deduplicated_and_idempotent() -> None:
 
 def test_compaction_model_must_be_a_provider_model_ref() -> None:
     with pytest.raises(ValueError, match="MODEL_COMPACT"):
-        _settings(MODEL_COMPACT="no-slash")
+        _ = _settings(MODEL_COMPACT="no-slash")

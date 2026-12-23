@@ -131,7 +131,7 @@ console.log(`FCC_OPENCODE_PORT=${server.port}`);
 
 def _cache_root() -> Path:
     override = os.environ.get("FCC_OPENCODE_BUN_CACHE")
-    if override:
+    if override not in (None, ""):
         return Path(override).expanduser()
     if sys.platform == "win32":
         base = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData/Local"))
@@ -208,13 +208,13 @@ class OpenCodeBunTransport:
         task = self._stderr_task
         self._stderr_task = None
         if task is not None:
-            task.cancel()
+            _ = task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
     async def _ensure_bun(self) -> Path:
         override = os.environ.get("FCC_OPENCODE_BUN")
-        if override:
+        if override not in (None, ""):
             path = Path(override).expanduser()
             if not path.is_file():
                 raise ApplicationUnavailableError(
@@ -262,9 +262,9 @@ class OpenCodeBunTransport:
                     ) as client,
                     client.stream("GET", f"{_RELEASE}/{asset}") as response,
                 ):
-                    response.raise_for_status()
+                    _ = response.raise_for_status()
                     async for chunk in response.aiter_bytes(_DOWNLOAD_CHUNK):
-                        archive.write(chunk)
+                        _ = archive.write(chunk)
                         hasher.update(chunk)
         except Exception as exc:
             path.unlink(missing_ok=True)
@@ -284,7 +284,7 @@ class OpenCodeBunTransport:
         path = _cache_root() / BUN_VERSION / "free-tier-proxy.mjs"
         path.parent.mkdir(parents=True, exist_ok=True)
         if not path.is_file() or path.read_text(encoding="utf-8") != _PROXY_SCRIPT:
-            path.write_text(_PROXY_SCRIPT, encoding="utf-8", newline="\n")
+            _ = path.write_text(_PROXY_SCRIPT, encoding="utf-8", newline="\n")
         return path
 
     async def _spawn(self, bun: Path, script: Path) -> int:
@@ -292,11 +292,11 @@ class OpenCodeBunTransport:
         env["FCC_OPENCODE_PORT"] = "0"
         env["FCC_OPENCODE_UPSTREAM"] = self._upstream
         for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
-            if self._config.proxy:
+            if self._config.proxy not in (None, ""):
                 if name != "NO_PROXY":
                     env[name] = self._config.proxy
             else:
-                env.pop(name, None)
+                _ = env.pop(name, None)
         try:
             process = await asyncio.create_subprocess_exec(
                 str(bun),
@@ -326,12 +326,12 @@ class OpenCodeBunTransport:
                 raise ApplicationUnavailableError(
                     "The OpenCode free-tier Bun sidecar did not become ready in time."
                 ) from None
-            if not line:
+            if len(line) == 0:
                 error = await self._stderr_text(process)
                 await self._stop(process)
                 raise ApplicationUnavailableError(
                     "The OpenCode free-tier Bun sidecar exited during startup"
-                    + (f": {error}" if error else ".")
+                    + (f": {error}" if error != "" else ".")
                 )
             text = line.decode("utf-8", "replace").strip()
             if text.startswith(_READY_PREFIX):
@@ -383,12 +383,12 @@ def _extract_member(archive: Path, member: str, target: Path) -> None:
             shutil.copyfileobj(source, destination)
         if sys.platform != "win32":
             temporary.chmod(0o755)
-        temporary.replace(target)
+        _ = temporary.replace(target)
 
 
 async def _drain_stderr(stream: asyncio.StreamReader) -> None:
     try:
-        while line := await stream.readline():
+        while len(line := await stream.readline()) > 0:
             logger.debug(
                 "OpenCode Bun sidecar: {}", line.decode("utf-8", "replace").rstrip()
             )

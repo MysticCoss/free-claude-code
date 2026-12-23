@@ -5,6 +5,7 @@ it. An in-app update ends the process so the guardian can replace it; in the
 desktop app that stop has to go through the tray controller's quit.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from free_claude_code.cli import desktop
@@ -13,10 +14,15 @@ from free_claude_code.config.settings import Settings
 
 def test_desktop_hands_the_controllers_quit_to_the_runtime() -> None:
     settings = Settings.model_construct(host="0.0.0.0", port=8082)
-    instance_lock = MagicMock()
-    instance_lock.acquire.return_value = True
-    supervisor = MagicMock()
-    controller = MagicMock()
+    instance_lock = SimpleNamespace(
+        acquire=MagicMock(return_value=True), release=MagicMock()
+    )
+    supervisor = SimpleNamespace(
+        process_stop_callback=None, request_open_admin=MagicMock()
+    )
+    controller = SimpleNamespace(
+        quit=(quit_app := MagicMock()), run=(run := MagicMock())
+    )
 
     with (
         patch.object(desktop, "load_server_settings", return_value=settings),
@@ -26,5 +32,5 @@ def test_desktop_hands_the_controllers_quit_to_the_runtime() -> None:
     ):
         desktop.launch_desktop(MagicMock())
 
-    assert supervisor.process_stop_callback is controller.quit
-    controller.run.assert_called_once_with()
+    assert vars(supervisor)["process_stop_callback"] is quit_app
+    run.assert_called_once_with()

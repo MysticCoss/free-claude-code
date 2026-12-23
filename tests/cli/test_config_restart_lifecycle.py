@@ -7,6 +7,7 @@ import time
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import Never
 
 import httpx
 import pytest
@@ -17,10 +18,12 @@ from free_claude_code.application.code_sessions import CodeService
 from free_claude_code.cli import commands, desktop
 from free_claude_code.cli.desktop import DesktopController
 from free_claude_code.cli.launchers import common
+from free_claude_code.cli.launchers.common import ProxyProbe
 from free_claude_code.config import paths
 from free_claude_code.config.loader import ManagedConfigSnapshot, ManagedConfigStore
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.interprocess_lock import InterprocessFileLock
+from free_claude_code.core.json_types import JsonObject
 from free_claude_code.providers.runtime import ProviderRuntime
 from free_claude_code.runtime.application import (
     ApplicationRuntime,
@@ -34,7 +37,7 @@ from free_claude_code.runtime.provider_manager import ProviderRuntimeManager
 from free_claude_code.runtime.sqlite_database import SQLiteDatabase
 from tests.code_sessions_support import FakeHarness
 from tests.web_tools_support import StubWebToolsClient
-from tests.wire_payload import object_payload, response_object
+from tests.wire_payload import object_payload, response_object, string_payload
 
 
 @pytest.mark.parametrize("owner_kind", ["desktop", "terminal"])
@@ -62,7 +65,7 @@ def test_harness_waits_through_owner_apply_restart(
         settings: Settings,
         restart_callback: RestartCallback,
         process_stop_callback: ProcessStopCallback | None = None,
-    ):
+    ) -> RuntimeASGIApp:
         manager = ProviderRuntimeManager(
             settings,
             runtime_factory=lambda snapshot, admission_registry, history_cache=None: (
@@ -71,7 +74,7 @@ def test_harness_waits_through_owner_apply_restart(
         )
         monkeypatch.setattr(manager, "start_model_list_refresh", lambda: None)
 
-        def replace_start_pass(*args: object, **kwargs: object):
+        def replace_start_pass(*args: object, **kwargs: object) -> None:
             return None
 
         monkeypatch.setattr(manager, "_start_pass", replace_start_pass)
@@ -112,7 +115,7 @@ def test_harness_waits_through_owner_apply_restart(
     monkeypatch.setattr(common, "PROXY_PREFLIGHT_TIMEOUT_SECONDS", 0.1)
     monkeypatch.setattr(common, "SERVER_STARTUP_POLL_SECONDS", 0.01)
 
-    def unexpected_spawn(_env):
+    def unexpected_spawn(_env: Mapping[str, str]) -> Never:
         pytest.fail("The existing FCC process must own its restart")
 
     monkeypatch.setattr(common, "_spawn_server", unexpected_spawn)
@@ -125,8 +128,8 @@ def test_harness_waits_through_owner_apply_restart(
         *,
         open_admin_browser: bool,
         restart_generation: int,
-    ):
-        if runtimes:
+    ) -> bool:
+        if len(runtimes) > 0:
             restart_entered.set()
             assert release_restart.wait(10)
         return run_once(
@@ -141,7 +144,7 @@ def test_harness_waits_through_owner_apply_restart(
 
     def release_when_waiting(
         proxy_root_url: str, process: subprocess.Popen[bytes] | None, *, deadline: float
-    ):
+    ) -> ProxyProbe | str:
         release_restart.set()
         return wait_for_server(proxy_root_url, process, deadline=deadline)
 
@@ -154,17 +157,17 @@ def test_harness_waits_through_owner_apply_restart(
             self.stopped = threading.Event()
             trays.append(self)
 
-        def run(self, setup: Callable[[], None]):
+        def run(self, setup: Callable[[], None]) -> None:
             setup()
             assert self.stopped.wait(20)
 
-        def stop(self):
+        def stop(self) -> None:
             self.stopped.set()
 
     errors = []
     supervisor = commands.ServerSupervisor(console_logging=False)
 
-    def serve_terminal():
+    def serve_terminal() -> None:
         try:
             supervisor.run(open_admin_browser=False)
         except BaseException as exc:
@@ -179,7 +182,7 @@ def test_harness_waits_through_owner_apply_restart(
     try:
         with httpx.Client(trust_env=False, timeout=1) as client:
 
-            def code_ready(on_port: int):
+            def code_ready(on_port: int) -> None:
                 deadline = time.monotonic() + 10
                 while time.monotonic() < deadline:
                     response = client.get(
@@ -211,7 +214,10 @@ def test_harness_waits_through_owner_apply_restart(
                 },
             )
             assert response.status_code == 200
-            assert object_payload(response_object(response)["restart"])["automatic"]
+            assert (
+                object_payload(response_object(response)["restart"])["automatic"]
+                is True
+            )
             assert restart_entered.wait(5)
             with pytest.raises(OSError, match="already owns"):
                 commands.ServerSupervisor().run(open_admin_browser=False)
@@ -228,13 +234,13 @@ def test_harness_waits_through_owner_apply_restart(
             code_ready(next_port)
     finally:
         release_restart.set()
-        if trays:
+        if len(trays) > 0:
             trays[0].controller.quit()
         else:
             supervisor.request_stop()
         owner.join(10)
     assert not owner.is_alive()
-    assert not errors
+    assert errors == []
     released = InterprocessFileLock(paths.server_owner_lock_path())
     assert released.acquire()
     released.release()
@@ -262,7 +268,7 @@ def test_supervised_http_apply_finishes_and_reconnects(
         settings: Settings,
         restart_callback: RestartCallback,
         process_stop_callback: ProcessStopCallback | None = None,
-    ):
+    ) -> RuntimeASGIApp:
         manager = ProviderRuntimeManager(
             settings,
             runtime_factory=lambda snapshot, admission_registry, history_cache=None: (
@@ -271,7 +277,7 @@ def test_supervised_http_apply_finishes_and_reconnects(
         )
         monkeypatch.setattr(manager, "start_model_list_refresh", lambda: None)
 
-        def replace_start_pass(*args: object, **kwargs: object):
+        def replace_start_pass(*args: object, **kwargs: object) -> None:
             return None
 
         monkeypatch.setattr(manager, "_start_pass", replace_start_pass)
@@ -300,7 +306,7 @@ def test_supervised_http_apply_finishes_and_reconnects(
     supervisor = commands.ServerSupervisor(console_logging=False)
     errors = []
 
-    def serve():
+    def serve() -> None:
         try:
             supervisor.run(open_admin_browser=False)
         except BaseException as exc:
@@ -315,15 +321,15 @@ def test_supervised_http_apply_finishes_and_reconnects(
         self: ManagedConfigStore,
         values: Mapping[str, str],
         expected: ManagedConfigSnapshot | None = None,
-    ):
+    ) -> None:
         entered.set()
         assert release.wait(10)
         commit(self, values, expected)
 
-    def wait_status(client: httpx.Client, old_id: str | None = None):
+    def wait_status(client: httpx.Client, old_id: str | None = None) -> JsonObject:
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            assert not errors
+            assert errors == []
             try:
                 response = client.get("/admin/api/status")
                 if response.status_code == 200:
@@ -359,8 +365,8 @@ def test_supervised_http_apply_finishes_and_reconnects(
                 response = apply.result(timeout=10)
             assert response.status_code == 200
             result = response_object(response)
-            assert result["applied"]
-            assert object_payload(result["restart"])["automatic"]
+            assert result["applied"] is True
+            assert object_payload(result["restart"])["automatic"] is True
             assert (
                 object_payload(result["restart"])["instance_id"]
                 == before["instance_id"]
@@ -370,7 +376,7 @@ def test_supervised_http_apply_finishes_and_reconnects(
                 == f"http://127.0.0.1:{port}/admin"
             )
             if not stop_during_commit:
-                after = wait_status(client, before["instance_id"])
+                after = wait_status(client, string_payload(before["instance_id"]))
                 assert after["pending_fields"] == []
                 assert len(runtimes) == 2
                 assert runtimes[0].is_closed
@@ -379,6 +385,6 @@ def test_supervised_http_apply_finishes_and_reconnects(
         supervisor.request_stop()
         thread.join(timeout=10)
     assert not thread.is_alive()
-    assert not errors
+    assert errors == []
     assert all(runtime.is_closed for runtime in runtimes)
     assert len(runtimes) == (1 if stop_during_commit else 2)

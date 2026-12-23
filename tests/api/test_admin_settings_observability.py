@@ -85,7 +85,7 @@ def test_log_level_debug_reaches_configure_logging(tmp_path: Path) -> None:
         ),
         patch("free_claude_code.runtime.bootstrap.configure_logging") as configure,
     ):
-        build_asgi_app(settings)
+        _ = build_asgi_app(settings)
 
     configure.assert_called_once_with(
         Path(log_path),
@@ -103,7 +103,7 @@ def test_log_raw_cli_diagnostics_wires_from_settings_into_parser() -> None:
 
     secret = "wired-cli-secret-abc123"
     with patch("free_claude_code.messaging.event_parser.logger.info") as log_info:
-        parse_cli_event(
+        _ = parse_cli_event(
             {"type": "error", "error": {"message": secret}},
             log_raw_cli=runner._log_raw_cli_diagnostics,
         )
@@ -129,7 +129,7 @@ def test_log_raw_messaging_content_true_logs_text_preview(
         return message
 
     with caplog.at_level(logging.INFO):
-        discord_text_message_from_event(
+        _ = discord_text_message_from_event(
             make_message(secret),
             log_raw_messaging_content=settings.log_raw_messaging_content,
         )
@@ -139,7 +139,7 @@ def test_log_raw_messaging_content_true_logs_text_preview(
 
     caplog.clear()
     with caplog.at_level(logging.INFO):
-        discord_text_message_from_event(
+        _ = discord_text_message_from_event(
             make_message(secret),
             log_raw_messaging_content=False,
         )
@@ -163,16 +163,17 @@ def test_log_raw_sse_events_true_logs_event_body(
     sse_records = [
         record for record in caplog.records if "SSE_EVENT" in record.getMessage()
     ]
-    assert sse_records
+    assert len(sse_records) > 0
     assert secret in " | ".join(record.getMessage() for record in sse_records)
 
     caplog.clear()
     quiet = AnthropicSseEmitter(log_raw_events=False)
     with caplog.at_level(logging.DEBUG):
-        quiet.event("message_start", {"secret_body": secret})
-    assert not [
-        record for record in caplog.records if "SSE_EVENT" in record.getMessage()
-    ]
+        _ = quiet.event("message_start", {"secret_body": secret})
+    assert (
+        len([record for record in caplog.records if "SSE_EVENT" in record.getMessage()])
+        == 0
+    )
 
 
 @pytest.mark.asyncio

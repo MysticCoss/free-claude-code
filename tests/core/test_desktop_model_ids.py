@@ -77,7 +77,7 @@ def test_desktop_munging_matches_documented_scheme(ref: str, munged: str) -> Non
 )
 def test_malformed_munged_refs_are_rejected(bad: str) -> None:
     with pytest.raises(ValueError):
-        unmunge_desktop_ref(bad)
+        _ = unmunge_desktop_ref(bad)
 
 
 @pytest.mark.parametrize(
@@ -95,4 +95,4 @@ def test_malformed_munged_refs_are_rejected(bad: str) -> None:
 @pytest.mark.parametrize("prefix", ["claude-fcc/", "claude-3-fcc/"])
 def test_malformed_reserved_ids_do_not_fall_through(prefix: str, suffix: str) -> None:
     with pytest.raises(ValueError):
-        decode_gateway_model_id(prefix + suffix)
+        _ = decode_gateway_model_id(prefix + suffix)

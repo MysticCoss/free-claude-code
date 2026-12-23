@@ -105,7 +105,7 @@ def test_update_check_fetches_and_caches(
     assert body["latest_version"] == "99.0.0"
     assert body["update_available"] is True
 
-    (tmp_path / "update" / "state.json").read_text(encoding="utf-8")
+    _ = (tmp_path / "update" / "state.json").read_text(encoding="utf-8")
     status = response_object(client.get("/admin/api/update"))
     assert status["latest_version"] == "99.0.0"
 
@@ -176,7 +176,7 @@ def test_update_apply_conflicts_while_guardian_runs(
     _serve_newer(monkeypatch)
     progress_dir = tmp_path / "update"
     progress_dir.mkdir(parents=True, exist_ok=True)
-    (progress_dir / "progress.json").write_text(
+    _ = (progress_dir / "progress.json").write_text(
         json.dumps({"stage": "downloading", "updated_ts": time.time()}),
         encoding="utf-8",
     )
@@ -257,7 +257,7 @@ async def test_auto_update_loop_stops_process_after_applying(
     await runtime.start()
     try:
         for _ in range(200):
-            if calls.stop:
+            if calls.stop != 0:
                 break
             await asyncio.sleep(0.01)
     finally:
@@ -325,14 +325,18 @@ def test_supervisor_wires_process_stop_callback(
     settings = Settings(host="127.0.0.1", port=address[1])
 
     with pytest.raises(RuntimeError):
-        supervisor._run_once(settings, open_admin_browser=False, restart_generation=0)
+        _ = supervisor._run_once(
+            settings, open_admin_browser=False, restart_generation=0
+        )
 
     assert recorded["stop"] == supervisor.request_stop
 
     custom = Calls().record_stop
     supervisor.process_stop_callback = custom
     with pytest.raises(RuntimeError):
-        supervisor._run_once(settings, open_admin_browser=False, restart_generation=1)
+        _ = supervisor._run_once(
+            settings, open_admin_browser=False, restart_generation=1
+        )
 
     assert recorded["stop"] is custom
 

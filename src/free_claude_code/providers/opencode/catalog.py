@@ -9,8 +9,10 @@ from types import MappingProxyType
 import httpx
 
 from free_claude_code.application.model_metadata import ProviderModelInfo
+from free_claude_code.core.json_types import is_wire_list, is_wire_mapping
 from free_claude_code.core.model_capabilities import ModelInputModality
 from free_claude_code.core.reasoning import ReasoningCapability, ReasoningEffort
+from free_claude_code.core.text import text_or
 from free_claude_code.providers.admission import (
     ProviderAdmission,
     ProviderOperationKind,
@@ -154,21 +156,23 @@ def parse_open_code_catalog(
         raw_modalities = model.get("modalities")
         input_modalities = (
             optional_input_modalities(raw_modalities.get("input"))
-            if isinstance(raw_modalities, Mapping)
+            if is_wire_mapping(raw_modalities)
             else None
         )
         limit = model.get("limit")
         context_window_tokens = (
             optional_positive_int(limit.get("context"))
-            if isinstance(limit, Mapping)
+            if is_wire_mapping(limit)
             else None
         )
         max_output_tokens = (
             optional_positive_int(limit.get("output"))
-            if isinstance(limit, Mapping)
+            if is_wire_mapping(limit)
             else None
         )
-        effective_package = model_package or provider_package or _DEFAULT_PACKAGE
+        effective_package = text_or(
+            model_package, text_or(provider_package, _DEFAULT_PACKAGE)
+        )
         route = OpenCodeModelRoute(
             selector_id=selector_id,
             upstream_model_id=upstream_model_id,
@@ -192,7 +196,7 @@ def parse_open_code_catalog(
         )
         routes[selector_id] = route
 
-    if not routes:
+    if len(routes) == 0:
         raise _catalog_error(provider_name, "no active or beta models")
     model_infos = frozenset(route.model_info for route in routes.values())
     return OpenCodeCatalogSnapshot(
@@ -216,14 +220,18 @@ class OpenCodeCatalog:
         self._provider_key = provider_key
         self._provider_name = provider_name
         self._admission = admission
-        self._client = client or httpx.AsyncClient(
-            proxy=config.proxy,
-            timeout=httpx.Timeout(
-                config.http_read_timeout,
-                connect=config.http_connect_timeout,
-                read=config.http_read_timeout,
-                write=config.http_write_timeout,
-            ),
+        self._client = (
+            client
+            if client is not None
+            else httpx.AsyncClient(
+                proxy=config.proxy,
+                timeout=httpx.Timeout(
+                    config.http_read_timeout,
+                    connect=config.http_connect_timeout,
+                    read=config.http_read_timeout,
+                    write=config.http_write_timeout,
+                ),
+            )
         )
         self._snapshot: OpenCodeCatalogSnapshot | None = None
         self._lock = asyncio.Lock()
@@ -272,9 +280,8 @@ class OpenCodeCatalog:
                 },
             )
             try:
-                response.raise_for_status()
                 try:
-                    payload: object = response.json()
+                    payload: object = response.raise_for_status().json()
                 except ValueError as exc:
                     raise _catalog_error(
                         self._provider_name,
@@ -302,7 +309,7 @@ def _mapping(
     provider_name: str,
     location: str,
 ) -> Mapping[object, object]:
-    if isinstance(value, Mapping):
+    if is_wire_mapping(value):
         return value
     raise _catalog_error(provider_name, f"expected {location}")
 
@@ -313,7 +320,7 @@ def _required_string(
     provider_name: str,
     location: str,
 ) -> str:
-    if isinstance(value, str) and (normalized := value.strip()):
+    if isinstance(value, str) and ((normalized := value.strip()) != ""):
         return normalized
     raise _catalog_error(provider_name, f"expected non-empty {location}")
 
@@ -344,15 +351,15 @@ def _reasoning_efforts(options: object) -> frozenset[ReasoningEffort]:
     efforts matter here; ``none`` and unknown names are not FCC efforts, and
     malformed optional metadata means no declared effort.
     """
-    if not isinstance(options, list):
+    if not is_wire_list(options):
         return frozenset()
     known = {effort.value: effort for effort in ReasoningEffort}
     efforts: set[ReasoningEffort] = set()
     for option in options:
-        if not isinstance(option, Mapping) or option.get("type") != "effort":
+        if not is_wire_mapping(option) or option.get("type") != "effort":
             continue
         values = option.get("values")
-        if not isinstance(values, list):
+        if not is_wire_list(values):
             continue
         efforts.update(
             known[value]
@@ -370,7 +377,7 @@ def _is_free_tier_model(model: Mapping[object, object]) -> bool:
     is not declared free.
     """
     cost = model.get("cost")
-    if not isinstance(cost, Mapping):
+    if not is_wire_mapping(cost):
         return False
     input_cost = cost.get("input")
     output_cost = cost.get("output")

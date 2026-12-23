@@ -48,7 +48,7 @@ async def test_supervisor_drains_admin_event_feed_without_forced_cancellation(
         *,
         restart_callback: RestartCallback,
         process_stop_callback: ProcessStopCallback | None = None,
-    ):
+    ) -> RuntimeASGIApp:
         app = build_asgi_app(
             settings,
             restart_callback=restart_callback,
@@ -64,7 +64,7 @@ async def test_supervisor_drains_admin_event_feed_without_forced_cancellation(
 
     monkeypatch.setattr(commands, "load_server_settings", lambda: settings)
 
-    def callback(*args: object, **kwargs: object):
+    def callback(*args: object, **kwargs: object) -> None:
         return None
 
     monkeypatch.setattr(

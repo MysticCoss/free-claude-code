@@ -1,4 +1,5 @@
 import base64
+import importlib
 import json
 import os
 import re
@@ -27,7 +28,7 @@ from free_claude_code.application.updater import (
     UpdateService,
 )
 from free_claude_code.config.settings import Settings
-from free_claude_code.core.json_types import JsonObject, load_json_value
+from free_claude_code.core.json_types import JsonObject, is_wire_dict, load_json_value
 
 
 class SpawnRecorder:
@@ -111,7 +112,7 @@ def test_snapshot_reads_guardian_progress(
     tmp_path: Path, installed_version: str
 ) -> None:
     progress = tmp_path / "progress.json"
-    progress.write_text(
+    _ = progress.write_text(
         json.dumps(
             {
                 "stage": "checking",
@@ -134,7 +135,7 @@ def test_snapshot_ignores_stale_progress(
     tmp_path: Path, installed_version: str
 ) -> None:
     progress = tmp_path / "progress.json"
-    progress.write_text(
+    _ = progress.write_text(
         json.dumps(
             {
                 "stage": "installing",
@@ -153,7 +154,7 @@ def test_snapshot_ignores_stale_progress(
 
 def test_snapshot_surfaces_last_error(tmp_path: Path, installed_version: str) -> None:
     progress = tmp_path / "progress.json"
-    progress.write_text(
+    _ = progress.write_text(
         json.dumps({"stage": "error", "error": "the startup check failed"}),
         encoding="utf-8",
     )
@@ -180,7 +181,7 @@ def test_snapshot_surfaces_the_note_of_the_last_update(
     """FCC is stopped while its update runs: the Admin UI shows the note after."""
 
     progress = tmp_path / "progress.json"
-    progress.write_text(
+    _ = progress.write_text(
         json.dumps(
             {
                 "stage": stage,
@@ -305,13 +306,13 @@ async def test_apply_schedules_guardian_when_update_available(
     assert command[0] == ("powershell" if win32 else "bash")
     script = Path(command[1] if not win32 else command[command.index("-File") + 1])
     assert script.name == ("update_guardian.ps1" if win32 else "update_guardian.sh")
-    assert script.read_text(encoding="utf-8").strip()
+    assert script.read_text(encoding="utf-8").strip() != ""
     # The guardian checks the new version with this file before installing it.
     check = Path(update_startup_check.__file__)
     assert (script.parent / check.name).read_bytes() == check.read_bytes()
     # The test suite runs in CI; no update runs it.
     assert "-TestExclude" not in command
-    assert not [part for part in command if part.startswith("not test_")]
+    assert len([part for part in command if part.startswith("not test_")]) == 0
     assert "5.23.0" in command
     progress = service.snapshot(_settings())
     assert progress["target_version"] == "5.23.0"
@@ -358,7 +359,7 @@ async def test_apply_refuses_while_guardian_runs(
     tmp_path: Path, installed_version: str, no_network: list[str]
 ) -> None:
     progress = tmp_path / "progress.json"
-    progress.write_text(
+    _ = progress.write_text(
         json.dumps({"stage": "downloading", "updated_ts": time.time()}),
         encoding="utf-8",
     )
@@ -373,7 +374,7 @@ async def test_apply_ignores_stale_progress_after_dead_guardian(
     tmp_path: Path, installed_version: str, no_network: list[str]
 ) -> None:
     progress = tmp_path / "progress.json"
-    progress.write_text(
+    _ = progress.write_text(
         json.dumps({"stage": "checking", "updated_ts": time.time() - 5 * 3600}),
         encoding="utf-8",
     )
@@ -487,9 +488,9 @@ def test_win32_spawn_flags_hide_window_without_detaching() -> None:
     create_new_process_group = 0x00000200
     create_no_window = 0x08000000
     flags = updater_module._WIN32_SPAWN_FLAGS
-    assert flags & create_new_process_group
-    assert flags & create_no_window
-    assert not flags & detached_process
+    assert flags & create_new_process_group != 0
+    assert flags & create_no_window != 0
+    assert flags & detached_process == 0
 
 
 def test_default_spawn_uses_hidden_window_flags_on_win32(
@@ -510,7 +511,7 @@ def test_default_spawn_uses_hidden_window_flags_on_win32(
 
     assert (tmp_path / "guardian.log").exists()
     kwargs = captured["kwargs"]
-    assert isinstance(kwargs, dict)
+    assert is_wire_dict(kwargs)
     assert kwargs.get("creationflags") == updater_module._WIN32_SPAWN_FLAGS
     assert kwargs.get("stdin") is updater_module.subprocess.DEVNULL
 
@@ -532,7 +533,7 @@ def test_default_spawn_starts_new_session_on_posix(
     updater_module.default_spawn(["/bin/sh"])
 
     kwargs = captured["kwargs"]
-    assert isinstance(kwargs, dict)
+    assert is_wire_dict(kwargs)
     assert kwargs.get("start_new_session") is True
     assert "creationflags" not in kwargs
 
@@ -586,7 +587,7 @@ _ARCHIVE = "https://github.com/MysticCoss/free-claude-code/archive/refs/heads/ma
 def _distribution(site: Path, name: str, version: str) -> None:
     info = site / f"{name}-{version}.dist-info"
     info.mkdir(parents=True)
-    (info / "METADATA").write_text(
+    _ = (info / "METADATA").write_text(
         f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n", encoding="utf-8"
     )
 
@@ -605,13 +606,14 @@ def _installed_fcc(
 
     site = environment / "site-packages"
     site.mkdir(parents=True)
-    monkeypatch.syspath_prepend(str(site))
+    monkeypatch.setattr(sys, "path", [str(site), *sys.path])
+    importlib.invalidate_caches()
     if extras is not None:
         listed = ", ".join(f'"{extra}"' for extra in extras)
         fcc = (
             f'{{ name = "free-claude-code", extras = [{listed}], url = "{_ARCHIVE}" }}'
         )
-        (environment / "uv-receipt.toml").write_text(
+        _ = (environment / "uv-receipt.toml").write_text(
             f"[tool]\nrequirements = [{fcc}]\n", encoding="utf-8"
         )
     if torch is not None:
@@ -683,7 +685,8 @@ async def test_guardian_takes_the_pytorch_build_of_this_installation_only(
     _installed_fcc(tmp_path / "fcc", monkeypatch, extras=("voice-local",))
     elsewhere = tmp_path / "elsewhere"
     _distribution(elsewhere, "torch", "2.14.1+cu130")
-    monkeypatch.syspath_prepend(str(elsewhere))
+    monkeypatch.setattr(sys, "path", [str(elsewhere), *sys.path])
+    importlib.invalidate_caches()
     spawn = SpawnRecorder()
 
     await _service(tmp_path, spawn).apply(_settings())
@@ -794,7 +797,7 @@ async def test_prepare_cli_update_refuses_source_checkouts(
 async def test_prepare_cli_update_refuses_while_guardian_runs(
     tmp_path: Path, installed_version: str, no_network: list[str]
 ) -> None:
-    (tmp_path / "progress.json").write_text(
+    _ = (tmp_path / "progress.json").write_text(
         json.dumps({"stage": "installing", "updated_ts": time.time()}),
         encoding="utf-8",
     )
@@ -843,7 +846,7 @@ def test_win32_launcher_runs_guardian_at_unicode_path_and_keeps_exit_code(
     area = tmp_path / "José's 测试 100%"
     area.mkdir()
     guardian = area / "update_guardian.ps1"
-    guardian.write_text(
+    _ = guardian.write_text(
         "param([string]$Cwd, [string]$WorkDir)\n"
         'Write-Output "cwd=$Cwd|work=$WorkDir"\n'
         "exit 7\n",
@@ -921,9 +924,9 @@ def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
         "back\\slash",
     ]
     case = area / "case.json"
-    case.write_text(json.dumps(values), encoding="utf-8")
+    _ = case.write_text(json.dumps(values), encoding="utf-8")
     record = area / "record argv.py"
-    record.write_text(
+    _ = record.write_text(
         "import json, os, sys\n"
         "path = sys.argv[1]\n"
         "with open(path + '.tmp', 'w', encoding='utf-8') as stream:\n"
@@ -932,7 +935,7 @@ def test_win32_guardian_passes_each_argument_whole(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     harness = tmp_path / "harness.ps1"
-    harness.write_text(_GUARDIAN_HARNESS, encoding="ascii")
+    _ = harness.write_text(_GUARDIAN_HARNESS, encoding="ascii")
 
     result = subprocess.run(
         [
@@ -1055,7 +1058,7 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
         ),
     }
     cases = area / "cases.json"
-    cases.write_text(
+    _ = cases.write_text(
         json.dumps(
             [
                 {"name": name, "code": code, "timeout": timeout}
@@ -1065,7 +1068,7 @@ def test_win32_guardian_judges_a_process_by_its_exit_code(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     harness = tmp_path / "harness.ps1"
-    harness.write_text(_LOGGED_PROCESS_HARNESS, encoding="ascii")
+    _ = harness.write_text(_LOGGED_PROCESS_HARNESS, encoding="ascii")
     log = tmp_path / "harness.log"
 
     try:
@@ -1208,11 +1211,13 @@ def _run_win32_guardian(
     work_dir.mkdir()
     tools = tmp_path / "tools"
     tools.mkdir()
-    (tools / "exported.txt").write_text(_EXPORTED_LOCK, encoding="utf-8")
+    _ = (tools / "exported.txt").write_text(_EXPORTED_LOCK, encoding="utf-8")
     # ping waits a second between its echoes, in a process of its own.
-    wait = f"ping -n {check_seconds + 1} 127.0.0.1 >nul & " if check_seconds else ""
+    wait = (
+        f"ping -n {check_seconds + 1} 127.0.0.1 >nul & " if check_seconds != 0 else ""
+    )
     # No path written into the stub: cmd reads it in the OEM code page.
-    (tools / "uv.cmd").write_text(
+    _ = (tools / "uv.cmd").write_text(
         '@>>"%~dp0calls.txt" echo %*\n'
         '@if "%1"=="export" goto export\n'
         '@if "%1 %2"=="tool run" goto check\n'
@@ -1241,7 +1246,7 @@ def _run_win32_guardian(
     )
     assert patched == 1
     guardian = tmp_path / "update_guardian.ps1"
-    guardian.write_text(text, encoding="utf-8-sig")
+    _ = guardian.write_text(text, encoding="utf-8-sig")
     progress = tmp_path / "progress.json"
     environment = {
         **os.environ,
@@ -1279,8 +1284,8 @@ def _run_win32_guardian(
                 if check_timeout is not None
                 else []
             ),
-            *(["-Extras", extras] if extras else []),
-            *(["-TorchBackend", torch_backend] if torch_backend else []),
+            *(["-Extras", extras] if extras != "" else []),
+            *(["-TorchBackend", torch_backend] if torch_backend != "" else []),
         ],
         env=environment,
         capture_output=True,
@@ -1547,12 +1552,12 @@ def test_win32_guardian_survives_the_module_path_of_powershell_7(
     modules = tmp_path / "PowerShell 7 modules"
     archive_module = modules / "Microsoft.PowerShell.Archive"
     archive_module.mkdir(parents=True)
-    (archive_module / "Microsoft.PowerShell.Archive.psd1").write_text(
+    _ = (archive_module / "Microsoft.PowerShell.Archive.psd1").write_text(
         "@{ RootModule = 'Microsoft.PowerShell.Archive.psm1'; ModuleVersion = '1.2.5';"
         " FunctionsToExport = 'Expand-Archive' }\n",
         encoding="ascii",
     )
-    (archive_module / "Microsoft.PowerShell.Archive.psm1").write_text(
+    _ = (archive_module / "Microsoft.PowerShell.Archive.psm1").write_text(
         "function Expand-Archive { throw 'This module needs a newer .NET.' }\n",
         encoding="ascii",
     )
@@ -1604,10 +1609,10 @@ def test_guardians_export_this_lock_as_pins_that_the_check_reads(
     pins = [
         line
         for line in constraints.read_text(encoding="utf-8").splitlines()
-        if line and not line.startswith(("#", " "))
+        if line != "" and not line.startswith(("#", " "))
     ]
     assert len(pins) > 50
-    assert [line for line in pins if not update_startup_check.PIN.match(line)] == []
+    assert [line for line in pins if update_startup_check.PIN.match(line) is None] == []
     assert not any(
         line.lower().startswith(f"{update_startup_check.DISTRIBUTION}==")
         for line in pins
@@ -1656,7 +1661,7 @@ _POSIX_GUARDIAN_TOOLS = (
 
 
 def _executable(path: Path, body: str) -> None:
-    path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
+    _ = path.write_text(f"#!/bin/sh\n{body}", encoding="utf-8", newline="\n")
     path.chmod(0o755)
 
 
@@ -1703,8 +1708,9 @@ def _run_posix_guardian(
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     exported = tmp_path / "exported lock.txt"
-    exported.write_text(_EXPORTED_LOCK, encoding="utf-8")
-    export = export or f"cat '{exported}' >'{work_dir}/lock.txt'\n"
+    _ = exported.write_text(_EXPORTED_LOCK, encoding="utf-8")
+    if export == "":
+        export = f"cat '{exported}' >'{work_dir}/lock.txt'\n"
     uv = tools / "uv" if uv_directory == "system" else home / uv_directory / "uv"
     uv.parent.mkdir(parents=True, exist_ok=True)
     _executable(
@@ -1712,7 +1718,7 @@ def _run_posix_guardian(
         f"printf '%s' \"$PATH\" >'{tmp_path / 'path of uv.txt'}'\n"
         f"echo \"uv $*${{UV_PYTHON_PREFERENCE:+ (preference)}}\" >>'{calls}'\n"
         f"[ \"$*\" != 'tool dir --bin' ] || echo '{tool_bin}'\n"
-        + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check else "")
+        + (f'if [ "$1 $2" = "tool run" ]; then\n{check}fi\n' if check != "" else "")
         + f'if [ "$1" = "export" ]; then\n{export}fi\n',
     )
     _executable(
@@ -1745,7 +1751,7 @@ def _run_posix_guardian(
     )
     assert patched == 1
     guardian = tmp_path / "update_guardian.sh"
-    guardian.write_text(text, encoding="utf-8", newline="\n")
+    _ = guardian.write_text(text, encoding="utf-8", newline="\n")
     progress = tmp_path / "progress.json"
     command = [
         bash,
@@ -1760,10 +1766,10 @@ def _run_posix_guardian(
         str(tmp_path),
     ]
     limit = "" if check_timeout is None else str(check_timeout)
-    if extras or torch_backend:
+    if extras != "" or torch_backend != "":
         # As the updater passes them: after the time limits, empty for defaults.
         command += [limit, "", extras, torch_backend]
-    elif limit:
+    elif limit != "":
         command.append(limit)
 
     # Every process that the update starts inherits this pipe, which reads as
@@ -1792,7 +1798,7 @@ def _run_posix_guardian(
             time.sleep(0.05)
         ended = select.select([running], [], [], 10)[0]
 
-    assert ended, "the update left a process running"
+    assert len(ended) > 0, "the update left a process running"
     state = load_json_value(progress.read_text(encoding="utf-8"))
     assert isinstance(state, dict)
     made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
@@ -1906,7 +1912,7 @@ def test_posix_guardian_keeps_an_update_whose_app_was_not_repaired(
     assert calls[-1] == "fcc-desktop --refresh-macos-app"
     assert "the macOS app was not refreshed (exit 3)" in output
     assert (tmp_path / "work/app.out").read_text(encoding="utf-8") == "from the app\n"
-    assert path
+    assert path != ""
 
 
 @_POSIX_ONLY
@@ -2138,7 +2144,7 @@ def test_posix_guardian_stops_a_check_that_takes_too_long(tmp_path: Path) -> Non
 
     assert state["stage"] == "error", output
     assert "startup check timed out after 2 seconds" in str(state["error"])
-    assert ready.read_text(encoding="utf-8").strip()
+    assert ready.read_text(encoding="utf-8").strip() != ""
     assert len(calls) == 2, calls
     assert path == str(tmp_path / "system")
     # Not after the minute that the check would have taken.
@@ -2172,7 +2178,7 @@ def test_posix_guardian_ends_its_check_when_it_is_stopped(
 
     assert state["stage"] == "error", output
     assert f"stopped by SIG{stop} " in str(state["error"])
-    assert ready.read_text(encoding="utf-8").strip()
+    assert ready.read_text(encoding="utf-8").strip() != ""
     assert len(calls) == 2, calls
     assert path == str(tmp_path / "system")
     assert time.monotonic() - started < 30
