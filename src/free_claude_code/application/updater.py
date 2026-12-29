@@ -1,10 +1,12 @@
 """In-app update orchestration from a GitHub branch.
 
 The update flow is: ``check`` (read the remote ``pyproject.toml`` version via
-raw.githubusercontent), ``apply`` (schedule a detached guardian process), and
-a full server process exit. The guardian (``update_guardian.ps1`` /
-``update_guardian.sh``) waits for this process to exit, asserts no other FCC
-processes are running, downloads the configured branch archive, pins its
+raw.githubusercontent), ``apply`` (download the configured branch archive, then
+schedule a detached guardian process), and a full server process exit. The
+download happens here, so that a failed one leaves the server running and the
+guardian's shell needs no network access of its own. The guardian
+(``update_guardian.ps1`` / ``update_guardian.sh``) waits for this process to
+exit, asserts no other FCC processes are running, unpacks the archive, pins its
 dependencies to the archive's ``uv.lock``, checks that the new version
 installs and imports its server (``update_startup_check.py``; the test suite
 runs in CI, not here), installs with ``uv tool install --force``, and
@@ -18,6 +20,7 @@ Ownership split (avoids any read-modify-write races):
 - ``progress.json`` — written only by the guardian (stage + messages).
 """
 
+import asyncio
 import base64
 import json
 import os
@@ -26,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from collections.abc import Callable
 from importlib.metadata import distributions
 from pathlib import Path
@@ -59,9 +63,11 @@ CHECK_TTL_SECONDS = 300.0
 # was killed) so a crashed update run cannot block every future update.
 PROGRESS_STALE_SECONDS = 4 * 60 * 60.0
 # Guardian stages that mean an update run is still in flight.
-ACTIVE_STAGES = frozenset({"scheduled", "downloading", "checking", "installing"})
+ACTIVE_STAGES = frozenset({"scheduled", "checking", "installing"})
 # What the guardian runs, beside it in the work dir, before it installs.
 _STARTUP_CHECK = "update_startup_check.py"
+# The branch archive in the work dir; both guardian scripts unpack this name.
+_ARCHIVE_NAME = "source.zip"
 # CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW (win32 only, by value so the
 # module imports cleanly on every platform). DETACHED_PROCESS must NOT be
 # used here: a console-detached powershell.exe starts with no usable stdio,
@@ -69,7 +75,8 @@ _STARTUP_CHECK = "update_startup_check.py"
 # and the Admin UI waits forever. CREATE_NO_WINDOW still hides the window
 # while leaving the redirected log/progress handles working.
 _WIN32_SPAWN_FLAGS = 0x00000200 | 0x08000000
-_GUARDIAN_TIMEOUT_SECONDS = 20.0
+_FETCH_TIMEOUT_SECONDS = 20.0
+_DOWNLOAD_TIMEOUT_SECONDS = 600.0
 # Guardian relaunch payload meaning "relaunch nothing": a lone newline, since
 # PowerShell rejects an empty string for the mandatory -RelaunchB64.
 _NO_RELAUNCH_B64 = base64.b64encode(b"\n").decode("ascii")
@@ -120,11 +127,25 @@ def _powershell_quote(value: str) -> str:
 
 async def _fetch_text(url: str) -> str:
     async with httpx.AsyncClient(
-        timeout=_GUARDIAN_TIMEOUT_SECONDS, follow_redirects=True
+        timeout=_FETCH_TIMEOUT_SECONDS, follow_redirects=True
     ) as client:
         response = await client.get(url)
         _ = response.raise_for_status()
         return response.text
+
+
+async def download_archive(url: str, target: Path) -> None:
+    async with (
+        asyncio.timeout(_DOWNLOAD_TIMEOUT_SECONDS),
+        httpx.AsyncClient(
+            timeout=_FETCH_TIMEOUT_SECONDS, follow_redirects=True
+        ) as client,
+        client.stream("GET", url) as response,
+    ):
+        _ = response.raise_for_status()
+        with target.open("wb") as archive:
+            async for chunk in response.aiter_bytes():
+                _ = archive.write(chunk)
 
 
 def default_spawn(cmd: list[str]) -> None:
@@ -173,6 +194,7 @@ class UpdateService:
         self._spawn = spawn if spawn is not None else default_spawn
         # The environment that uv tool install made for this FCC.
         self._environment = environment if environment is not None else Path(sys.prefix)
+        self._downloading = False
 
     def snapshot(self, settings: Settings) -> JsonObject:
         """Return the Admin-facing update state without touching the network."""
@@ -268,7 +290,7 @@ class UpdateService:
                 "checkout. Reinstall with scripts/install.ps1 or install.sh."
             )
         snapshot = self.snapshot(settings)
-        if snapshot["in_progress"] is True:
+        if self._downloading or snapshot["in_progress"] is True:
             raise UpdateInProgressError("An update is already running.")
         if checked is None:
             checked = await self.check(settings, force=True)
@@ -286,13 +308,12 @@ class UpdateService:
                 "message": f"FCC {current} is already up to date with "
                 f"{settings.fcc_update_repo}@{settings.fcc_update_branch}.",
             }
-        self._prepare_work_dir()
+        await self._download_update(settings)
         script = self._install_guardian_script()
         try:
             self._spawn(
                 self._guardian_command(
                     script,
-                    settings=settings,
                     remote=remote,
                     wait_pid=os.getpid(),
                     relaunch_b64=base64.b64encode(
@@ -355,12 +376,11 @@ class UpdateService:
             raise UpdateCheckFailedError("The update source version is unknown.")
         if checked.get("update_available") is not True:
             return checked, False
-        self._prepare_work_dir()
+        await self._download_update(settings)
         script = self._install_guardian_script()
         self._write_launcher(
             self._guardian_command(
                 script,
-                settings=settings,
                 remote=remote,
                 wait_pid=os.getpid(),
                 relaunch_b64=_NO_RELAUNCH_B64,
@@ -397,6 +417,33 @@ class UpdateService:
         state = _load_json(self._state_path)
         state.update(updates)
         _write_json(self._state_path, state)
+
+    async def _download_update(self, settings: Settings) -> None:
+        """Put the branch archive into a fresh work dir while FCC still runs."""
+
+        if self._downloading:
+            raise UpdateInProgressError("An update is already running.")
+        self._downloading = True
+        try:
+            self._prepare_work_dir()
+            archive = self._work_dir / _ARCHIVE_NAME
+            await download_archive(
+                build_archive_url(settings.fcc_update_repo, settings.fcc_update_branch),
+                archive,
+            )
+            if not zipfile.is_zipfile(archive):
+                raise UpdateCheckFailedError(
+                    "The downloaded update is not a complete zip archive. "
+                    "Nothing was installed."
+                )
+        except (httpx.HTTPError, OSError) as exc:
+            logger.warning("Update download failed: exc_type={}", type(exc).__name__)
+            raise UpdateCheckFailedError(
+                f"Could not download the update ({type(exc).__name__}). "
+                "Nothing was installed."
+            ) from exc
+        finally:
+            self._downloading = False
 
     def _prepare_work_dir(self) -> None:
         shutil.rmtree(self._work_dir, ignore_errors=True)
@@ -492,16 +539,12 @@ class UpdateService:
         self,
         script: Path,
         *,
-        settings: Settings,
         remote: str,
         wait_pid: int,
         relaunch_b64: str,
     ) -> list[str]:
         relaunch = relaunch_b64
         python_version = self._python_version()
-        archive_url = build_archive_url(
-            settings.fcc_update_repo, settings.fcc_update_branch
-        )
         extras = self._installed_extras()
         backend = self._installed_torch_backend()
         if sys.platform == "win32":
@@ -515,8 +558,6 @@ class UpdateService:
                 str(script),
                 "-WaitPid",
                 str(wait_pid),
-                "-ArchiveUrl",
-                archive_url,
                 "-TargetVersion",
                 remote,
                 "-WorkDir",
@@ -540,7 +581,6 @@ class UpdateService:
             "bash",
             str(script),
             str(wait_pid),
-            archive_url,
             remote,
             str(self._work_dir),
             str(self._progress_path),

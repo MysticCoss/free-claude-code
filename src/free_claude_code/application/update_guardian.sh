@@ -3,35 +3,34 @@
 #
 # Spawned by the Admin "Update" flow (free_claude_code.application.updater).
 # It waits for the old server process to exit, asserts that no FCC process
-# is running (like scripts/install.sh), downloads the configured GitHub
-# archive, pins its dependencies to the archive's uv.lock, checks that the new
-# version installs and imports its server (update_startup_check.py; the test
-# suite runs in CI, not here), installs with `uv tool install --force`, and
-# relaunches the original command. The new version keeps the extras installed
+# is running (like scripts/install.sh), unpacks the archive that FCC downloaded
+# into the work dir (source.zip) before it stopped, pins its dependencies to the
+# archive's uv.lock, checks that the new version installs and imports its server
+# (update_startup_check.py; the test suite runs in CI, not here), installs with
+# `uv tool install --force`, and relaunches the original command. The new version keeps the extras installed
 # now and their PyTorch build, or the CPU build of PyTorch when it does not
 # start with that one. Progress is written to the guardian-owned JSON file
 # consumed by the Admin UI.
 set -u
 
-if [ "$#" -lt 8 ]; then
-    echo "usage: $0 <wait-pid> <archive-url> <target-version> <work-dir> <progress-file> <relaunch-b64> <python-spec> <cwd> [check-timeout] [wait-timeout] [extras] [torch-backend]" >&2
+if [ "$#" -lt 7 ]; then
+    echo "usage: $0 <wait-pid> <target-version> <work-dir> <progress-file> <relaunch-b64> <python-spec> <cwd> [check-timeout] [wait-timeout] [extras] [torch-backend]" >&2
     exit 2
 fi
 
 WAIT_PID="$1"
-ARCHIVE_URL="$2"
-TARGET_VERSION="$3"
-WORK_DIR="$4"
-PROGRESS_FILE="$5"
-RELAUNCH_B64="$6"
-PYTHON_SPEC="$7"
-CWD="$8"
-CHECK_TIMEOUT="${9:-900}"
-WAIT_PID_TIMEOUT="${10:-120}"
+TARGET_VERSION="$2"
+WORK_DIR="$3"
+PROGRESS_FILE="$4"
+RELAUNCH_B64="$5"
+PYTHON_SPEC="$6"
+CWD="$7"
+CHECK_TIMEOUT="${8:-900}"
+WAIT_PID_TIMEOUT="${9:-120}"
 # The extras installed now, comma-separated as in free-claude-code[voice-local],
 # and their PyTorch build as uv's --torch-backend names it (cpu, cu130).
-EXTRAS="${11:-}"
-TORCH_BACKEND="${12:-}"
+EXTRAS="${10:-}"
+TORCH_BACKEND="${11:-}"
 # How long a startup check that is stopped has to end after TERM, before KILL.
 CHECK_GRACE_SECONDS=5
 
@@ -163,16 +162,9 @@ done
 
 command -v uv >/dev/null 2>&1 || fail "uv was not found on PATH. Install uv or update with scripts/install.sh."
 
-write_state "downloading" "Downloading ${ARCHIVE_URL}" ""
-rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"
+write_state "checking" "Checking that the new version installs and starts..." ""
+rm -rf "$WORK_DIR/source"
 mkdir -p "$WORK_DIR/source"
-if command -v curl >/dev/null 2>&1; then
-    curl -fsSL "$ARCHIVE_URL" -o "$WORK_DIR/source.zip" || fail "Could not download the update archive."
-elif command -v wget >/dev/null 2>&1; then
-    wget -q "$ARCHIVE_URL" -O "$WORK_DIR/source.zip" || fail "Could not download the update archive."
-else
-    fail "Neither curl nor wget is available to download the update archive."
-fi
 if command -v unzip >/dev/null 2>&1; then
     unzip -q "$WORK_DIR/source.zip" -d "$WORK_DIR/source" || fail "Could not extract the update archive."
 elif command -v python3 >/dev/null 2>&1; then
@@ -183,7 +175,6 @@ fi
 src_dir="$(find "$WORK_DIR/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
 [ -n "$src_dir" ] || fail "The update archive did not contain a source directory."
 
-write_state "checking" "Checking that the new version installs and starts..." ""
 # uv installs a tool with only the extras that its command names.
 package="free-claude-code${EXTRAS:+[$EXTRAS]}"
 # Dependencies come from where the installers take them (PyPI, and for PyTorch

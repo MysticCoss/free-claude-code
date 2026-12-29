@@ -1834,7 +1834,7 @@ function updateHintText(data) {
     return `Could not check the update source: ${data.check_error}`;
   }
   if (data.last_error) {
-    return `The last update attempt failed (${data.last_error}). It was rolled back to ${data.current_version} semantics: fix the cause and try again.`;
+    return `The last update did not install, so FCC is still ${data.current_version}. ${data.last_error}`;
   }
   const note = data.last_note ? ` ${data.last_note}` : "";
   if (data.update_available) {
@@ -1962,7 +1962,7 @@ async function waitForUpdateRestart(instanceId) {
 async function applyUpdate() {
   const data = state.update;
   if (state.updateBusy || !data || !data.capable || data.in_progress) return;
-  if (!window.confirm(`Update FCC ${data.current_version} → ${data.latest_version}?\n\nThe server will stop, check that the new version starts, install it, and relaunch automatically. This usually takes a minute or two.`)) {
+  if (!window.confirm(`Update FCC ${data.current_version} → ${data.latest_version}?\n\nFCC downloads the update first. The server then stops, checks that the new version starts, installs it, and relaunches automatically. This usually takes a minute or two.`)) {
     return;
   }
   state.updateBusy = true;
@@ -1979,6 +1979,7 @@ async function applyUpdate() {
         // Retry a transient loopback hiccup; the baseline must be trustworthy.
       }
     }
+    showMessage("Downloading the update. FCC keeps running until it is ready.", "ok");
     const result = await api("/admin/api/update/apply", { method: "POST" });
     if (!result.scheduled) {
       showMessage(result.message || "Already up to date.", "ok");

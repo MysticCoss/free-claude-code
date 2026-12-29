@@ -14,7 +14,7 @@
 
 [[feature]]
 id = "in-app-updater"
-summary = "Update from the fork's GitHub branch (FCC_UPDATE_REPO/BRANCH/AUTO/POLL_HOURS), guardians pinned to uv.lock, startup check, extras and PyTorch kept, CPU fallback, Admin Update panel and endpoints, auto-update loop."
+summary = "Update from the fork's GitHub branch, downloaded by FCC itself before it stops (FCC_UPDATE_REPO/BRANCH/AUTO/POLL_HOURS), guardians pinned to uv.lock, startup check, extras and PyTorch kept, CPU fallback, Admin Update panel and endpoints, auto-update loop."
 sources = [
     "src/free_claude_code/application/updater.py",
     "src/free_claude_code/application/update_guardian.sh",
@@ -29,6 +29,8 @@ sources = [
 ]
 sentinels = [
     "tests/application/test_updater.py::test_apply_schedules_guardian_when_update_available",
+    "tests/application/test_updater.py::test_apply_downloads_the_archive_before_the_guardian_starts",
+    "tests/application/test_updater.py::test_failed_download_leaves_fcc_running",
     "tests/application/test_updater.py::test_check_fetches_remote_version_and_caches_it",
     "tests/application/test_updater.py::test_apply_refuses_source_checkouts",
     "tests/application/test_updater.py::test_posix_guardian_pins_the_check_and_the_install_to_the_lock",
@@ -37,6 +39,7 @@ sentinels = [
     "tests/application/test_update_startup_check.py::test_startup_check_fails_when_the_server_cannot_import",
     "tests/core/test_updates.py::test_is_newer_version_with_fork_revision",
     "tests/core/test_updates.py::test_fork_revision_tuple",
+    "tests/api/test_admin_updates.py::test_every_admin_tab_survives_a_reload",
     "tests/api/test_admin_updates.py::test_update_status_reports_snapshot_fields",
     "tests/api/test_admin_updates.py::test_update_apply_schedules_guardian_and_stops_after_response",
     "tests/api/test_admin_updates.py::test_update_routes_are_loopback_only",
