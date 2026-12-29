@@ -1,7 +1,9 @@
 import asyncio
 import json
+import re
 import socket
 import time
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import override
@@ -36,6 +38,15 @@ class Calls:
         self.stop += 1
 
 
+@pytest.fixture(autouse=True)
+def _serve_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def fake_download(url: str, target: Path) -> None:
+        with zipfile.ZipFile(target, "w") as source:
+            source.writestr("free-claude-code-main/pyproject.toml", "")
+
+    monkeypatch.setattr(updater_module, "download_archive", fake_download)
+
+
 def _app(tmp_path: Path, calls: Calls, *, stop_callback: bool = True) -> FastAPI:
     updates = UpdateService(
         state_path=tmp_path / "update" / "state.json",
@@ -61,6 +72,28 @@ def _serve_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
         raise httpx.ConnectError("offline")
 
     monkeypatch.setattr(updater_module, "_fetch_text", failing_fetch)
+
+
+def test_every_admin_tab_survives_a_reload(tmp_path: Path) -> None:
+    """The page reloads its own URL after an update, so each tab needs a route."""
+    client = _local_client(_app(tmp_path, Calls()))
+    tabs = {
+        match.group(1)
+        for match in re.finditer(
+            r'<section id="view-\w+"[^>]* data-view="(\w+)"', client.get("/admin").text
+        )
+    }
+
+    assert "updates" in tabs
+    # Providers is the landing tab and lives at /admin itself.
+    for tab in tabs - {"providers"}:
+        assert client.get(f"/admin/{tab}").status_code == 200, tab
+
+
+def test_update_page_is_loopback_only(tmp_path: Path) -> None:
+    remote = TestClient(_app(tmp_path, Calls()), client=("203.0.113.10", 50000))
+
+    assert remote.get("/admin/updates").status_code == 403
 
 
 def test_update_status_reports_snapshot_fields(tmp_path: Path) -> None:
@@ -177,7 +210,7 @@ def test_update_apply_conflicts_while_guardian_runs(
     progress_dir = tmp_path / "update"
     progress_dir.mkdir(parents=True, exist_ok=True)
     _ = (progress_dir / "progress.json").write_text(
-        json.dumps({"stage": "downloading", "updated_ts": time.time()}),
+        json.dumps({"stage": "checking", "updated_ts": time.time()}),
         encoding="utf-8",
     )
     app = _app(tmp_path, Calls())
@@ -196,6 +229,24 @@ def test_update_apply_fails_when_source_unreachable(
     response = _local_client(app).post("/admin/api/update/apply")
 
     assert response.status_code == 502
+
+
+def test_failed_download_reports_why_and_keeps_the_server_running(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def failing_download(url: str, target: Path) -> None:
+        raise httpx.ConnectError("offline")
+
+    _serve_newer(monkeypatch)
+    monkeypatch.setattr(updater_module, "download_archive", failing_download)
+    calls = Calls()
+
+    response = _local_client(_app(tmp_path, calls)).post("/admin/api/update/apply")
+
+    assert response.status_code == 502
+    detail = string_payload(response_object(response)["detail"])
+    assert detail.startswith("Could not download the update")
+    assert (calls.spawn, calls.stop) == ([], 0)
 
 
 def test_update_disabled_for_source_checkouts(

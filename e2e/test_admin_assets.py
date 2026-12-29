@@ -4,13 +4,14 @@ from typing import TypedDict
 from urllib.parse import urlsplit
 
 import pytest
-from playwright.sync_api import Error, Page, Request, expect
+from playwright.sync_api import Error, Page, Request, Route, expect
 
 from e2e.form_support import assert_autofill_opt_out
 from e2e.layout import visible_bounds
 from e2e.navigation import assert_page_loaded
 from e2e.provider_support import api_key_input, open_provider
 from free_claude_code.core.version import package_version
+from tests.wire_payload import decode_object
 
 
 class _Measurements(TypedDict):
@@ -237,3 +238,38 @@ def test_admin_loads_current_release_assets_before_rendering_dynamic_content(
     assert "/admin/assets/admin.js" not in requested_paths
     assert not any("/chat_sessions." in path for path in requested_paths)
     assert page_errors == []
+
+
+def test_update_tab_survives_a_reload(page: Page, admin_base_url: str) -> None:
+    assert_page_loaded(page.goto(f"{admin_base_url}/admin"))
+    page.locator('.nav-link[data-view="updates"]').click()
+    expect(page).to_have_url(f"{admin_base_url}/admin/updates")
+
+    # Applying an update ends with this reload once the new server is up.
+    assert_page_loaded(page.reload())
+
+    expect(page.locator("#pageTitle")).to_have_text("Update")
+    expect(page.locator("#view-updates")).to_be_visible()
+
+
+def test_failed_update_says_why_after_the_reload(
+    page: Page, admin_base_url: str
+) -> None:
+    def failed(route: Route) -> None:
+        body = decode_object(route.fetch().body())
+        route.fulfill(
+            json=body
+            | {
+                "capable": True,
+                "in_progress": False,
+                "check_error": None,
+                "last_error": "Update failed: no connection.",
+            }
+        )
+
+    _ = page.route("**/admin/api/update", failed)
+    assert_page_loaded(page.goto(f"{admin_base_url}/admin/updates"))
+
+    expect(page.locator("#updateHint")).to_contain_text(
+        f"FCC is still {package_version()}. Update failed: no connection."
+    )
