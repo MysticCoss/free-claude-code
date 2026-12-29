@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import importlib
 import json
@@ -12,6 +13,7 @@ import time
 import tomllib
 import zipfile
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
 
 import httpx
@@ -29,6 +31,8 @@ from free_claude_code.application.updater import (
 )
 from free_claude_code.config.settings import Settings
 from free_claude_code.core.json_types import JsonObject, is_wire_dict, load_json_value
+
+_real_download = updater_module.download_archive
 
 
 class SpawnRecorder:
@@ -58,6 +62,25 @@ def _settings() -> Settings:
         fcc_update_auto=False,
         fcc_update_poll_hours=6.0,
     )
+
+
+def _write_archive(target: Path) -> None:
+    with zipfile.ZipFile(target, "w") as source:
+        source.writestr("free-claude-code-main/pyproject.toml", "")
+
+
+@pytest.fixture(autouse=True)
+def downloads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Serve the branch archive locally and record the URLs asked for."""
+
+    urls: list[str] = []
+
+    async def fake_download(url: str, target: Path) -> None:
+        urls.append(url)
+        _write_archive(target)
+
+    monkeypatch.setattr(updater_module, "download_archive", fake_download)
+    return urls
 
 
 @pytest.fixture
@@ -319,6 +342,115 @@ async def test_apply_schedules_guardian_when_update_available(
 
 
 @pytest.mark.asyncio
+async def test_apply_downloads_the_archive_before_the_guardian_starts(
+    tmp_path: Path, installed_version: str, no_network: list[str], downloads: list[str]
+) -> None:
+    ready: list[bool] = []
+    archive = tmp_path / "work" / "source.zip"
+
+    _ = await _service(
+        tmp_path, lambda _command: ready.append(zipfile.is_zipfile(archive))
+    ).apply(_settings())
+
+    assert downloads == [_ARCHIVE]
+    assert ready == [True]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cli", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (httpx.ConnectError("offline"), "Could not download the update (ConnectError)"),
+        (TimeoutError(), "Could not download the update (TimeoutError)"),
+        (None, "not a complete zip archive"),
+    ],
+)
+async def test_failed_download_leaves_fcc_running(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+    failure: Exception | None,
+    message: str,
+    cli: bool,
+) -> None:
+    async def broken(url: str, target: Path) -> None:
+        _ = target.write_bytes(b"PK cut short")
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(updater_module, "download_archive", broken)
+    spawn = SpawnRecorder()
+    service = _service(tmp_path, spawn)
+    launcher = tmp_path / "launcher"
+
+    for _attempt in range(2):  # A failure must not block the next attempt.
+        with pytest.raises(UpdateCheckFailedError, match=re.escape(message)):
+            if cli:
+                _ = await service.prepare_cli_update(_settings(), launcher)
+            else:
+                _ = await service.apply(_settings())
+
+    assert spawn.calls == []
+    assert not launcher.exists()
+
+
+@pytest.mark.asyncio
+async def test_download_follows_redirects_and_refuses_error_pages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/moved":
+            return httpx.Response(302, headers={"location": "https://cdn.test/zip"})
+        if request.url.path == "/zip":
+            return httpx.Response(200, content=b"archive")
+        return httpx.Response(404, content=b"no such branch")
+
+    transport = httpx.MockTransport(serve)
+    monkeypatch.setattr(
+        updater_module.httpx,
+        "AsyncClient",
+        partial(httpx.AsyncClient, transport=transport),
+    )
+    target = tmp_path / "source.zip"
+
+    await _real_download("https://github.test/moved", target)
+    assert target.read_bytes() == b"archive"
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await _real_download("https://github.test/missing", target)
+
+
+@pytest.mark.asyncio
+async def test_second_apply_is_refused_while_the_first_downloads(
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(url: str, target: Path) -> None:
+        started.set()
+        _ = await release.wait()
+        _write_archive(target)
+
+    monkeypatch.setattr(updater_module, "download_archive", slow)
+    spawn = SpawnRecorder()
+    service = _service(tmp_path, spawn)
+
+    first = asyncio.create_task(service.apply(_settings()))
+    _ = await started.wait()
+    with pytest.raises(UpdateInProgressError):
+        _ = await service.apply(_settings())
+    release.set()
+
+    assert (await first)["scheduled"] is True
+    assert len(spawn.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_apply_is_noop_when_already_up_to_date(
     tmp_path: Path,
     installed_version: str,
@@ -360,7 +492,7 @@ async def test_apply_refuses_while_guardian_runs(
 ) -> None:
     progress = tmp_path / "progress.json"
     _ = progress.write_text(
-        json.dumps({"stage": "downloading", "updated_ts": time.time()}),
+        json.dumps({"stage": "checking", "updated_ts": time.time()}),
         encoding="utf-8",
     )
     service = _service(tmp_path, SpawnRecorder())
@@ -441,7 +573,7 @@ async def test_run_auto_tick_swallows_check_failures(
 
 @pytest.mark.asyncio
 async def test_active_stages_cover_guardian_progress_windows() -> None:
-    assert {"scheduled", "downloading", "checking", "installing"} == set(ACTIVE_STAGES)
+    assert {"scheduled", "checking", "installing"} == set(ACTIVE_STAGES)
 
 
 def test_guardian_scripts_ship_beside_the_updater_module() -> None:
@@ -456,9 +588,13 @@ def test_guardian_scripts_ship_beside_the_updater_module() -> None:
         # A startup check stands where the test suite ran: CI runs the tests.
         assert Path(update_startup_check.__file__).name in script
         assert "pytest" not in script
+        # FCC downloads the archive itself: a policy may keep the guardian's
+        # shell off the network, as the Windows firewall can do to PowerShell.
+        assert "source.zip" in script
+        assert re.search(r"Invoke-WebRequest|curl|wget|https?://", script) is None
     # A successful update must clean the extracted tree and archive behind it
-    # (once before downloading, once after a successful install).
-    assert sh.count('rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"') == 2
+    # after a successful install, and never the archive before unpacking it.
+    assert sh.count('rm -rf "$WORK_DIR/source" "$WORK_DIR/source.zip"') == 1
     assert "Remove-Item -LiteralPath $leftover -Recurse -Force" in ps1
 
 
@@ -548,7 +684,7 @@ def _fetch_returning(monkeypatch: pytest.MonkeyPatch, text: str) -> None:
 def _python_arg(command: list[str]) -> str:
     if sys.platform == "win32":
         return command[command.index("-PythonSpec") + 1]
-    return command[8]
+    return command[7]
 
 
 @pytest.mark.asyncio
@@ -626,11 +762,11 @@ def _kept(command: list[str]) -> tuple[str, str]:
     if sys.platform == "win32":
         named = dict(zip(command[6::2], command[7::2], strict=True))
         return named.get("-Extras", ""), named.get("-TorchBackend", "")
-    # bash, the script and its eight arguments; then two empty time limits.
-    if len(command) == 10:
+    # bash, the script and its seven arguments; then two empty time limits.
+    if len(command) == 9:
         return "", ""
-    assert len(command) == 14 and command[10:12] == ["", ""], command
-    return command[12], command[13]
+    assert len(command) == 13 and command[9:11] == ["", ""], command
+    return command[11], command[12]
 
 
 @pytest.mark.asyncio
@@ -719,7 +855,10 @@ async def test_prepare_cli_update_keeps_the_extras_and_pytorch_build(
 
 @pytest.mark.asyncio
 async def test_prepare_cli_update_stages_foreground_launcher(
-    tmp_path: Path, installed_version: str, no_network: list[str]
+    tmp_path: Path,
+    installed_version: str,
+    no_network: list[str],
+    downloads: list[str],
 ) -> None:
     spawn = SpawnRecorder()
     service = _service(tmp_path, spawn)
@@ -736,7 +875,8 @@ async def test_prepare_cli_update_stages_foreground_launcher(
     )
     assert guardian in text
     assert "5.23.0" in text
-    assert "MysticCoss/free-claude-code/archive/refs/heads/main.zip" in text
+    assert downloads == [_ARCHIVE]
+    assert zipfile.is_zipfile(tmp_path / "work" / "source.zip")
     # No relaunch: the CLI caller is a one-shot command, not a server.
     assert updater_module._NO_RELAUNCH_B64 in text
     assert service.snapshot(_settings())["target_version"] == "5.23.0"
@@ -1204,11 +1344,9 @@ def _run_win32_guardian(
     Returns the guardian's exit code, its final state and every call to uv.
     """
 
-    archive = tmp_path / "archive.zip"
-    with zipfile.ZipFile(archive, "w") as source:
-        source.writestr("free-claude-code-main/pyproject.toml", "")
     work_dir = tmp_path / "work"
     work_dir.mkdir()
+    _write_archive(work_dir / "source.zip")
     tools = tmp_path / "tools"
     tools.mkdir()
     _ = (tools / "exported.txt").write_text(_EXPORTED_LOCK, encoding="utf-8")
@@ -1265,8 +1403,6 @@ def _run_win32_guardian(
             str(guardian),
             "-WaitPid",
             "999999999",
-            "-ArchiveUrl",
-            archive.as_uri(),
             "-TargetVersion",
             "5.23.0",
             "-WorkDir",
@@ -1640,7 +1776,6 @@ def test_updates_ignore_no_source_but_the_pytorch_index() -> None:
 _POSIX_GUARDIAN_TOOLS = (
     "base64",
     "cat",
-    "curl",
     "date",
     "dirname",
     "env",
@@ -1690,8 +1825,8 @@ def _run_posix_guardian(
 
     # The macOS app, opened from Finder, finds the system's bash 3.2.
     bash = "/bin/bash" if Path("/bin/bash").is_file() else shutil.which("bash")
-    if bash is None or shutil.which("curl") is None:
-        pytest.skip("the guardian needs bash and curl")
+    if bash is None:
+        pytest.skip("the guardian needs bash")
     if shutil.which("unzip") is None and shutil.which("python3") is None:
         pytest.skip("the guardian needs unzip or python3")
     home = tmp_path / "home of a user"
@@ -1707,6 +1842,7 @@ def _run_posix_guardian(
     calls = tmp_path / "calls.txt"
     work_dir = tmp_path / "work"
     work_dir.mkdir()
+    _write_archive(work_dir / "source.zip")
     exported = tmp_path / "exported lock.txt"
     _ = exported.write_text(_EXPORTED_LOCK, encoding="utf-8")
     if export == "":
@@ -1734,9 +1870,6 @@ def _run_posix_guardian(
         f"printf '%s' \"$PATH\" >'{relaunched}.tmp'\n"
         f"/bin/mv '{relaunched}.tmp' '{relaunched}'\n",
     )
-    archive = tmp_path / "archive.zip"
-    with zipfile.ZipFile(archive, "w") as source:
-        source.writestr("free-claude-code-main/pyproject.toml", "")
     script = Path(updater_module.__file__).with_name("update_guardian.sh")
     # Whoever runs this test may be using FCC meanwhile; the guardian would refuse.
     text, patched = re.subn(
@@ -1757,7 +1890,6 @@ def _run_posix_guardian(
         bash,
         str(guardian),
         "999999999",
-        archive.as_uri(),
         "5.23.0",
         str(work_dir),
         str(progress),

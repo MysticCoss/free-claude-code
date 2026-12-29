@@ -5,8 +5,8 @@
     Spawned by the Admin "Update" flow (free_claude_code.application.updater).
     It waits for the old server process to exit, asserts that no FCC process
     is running (like scripts/install.ps1 Assert-NoFccProcessesRunning),
-    downloads the configured GitHub archive, pins its dependencies to the
-    archive's uv.lock, checks that the new version installs and imports its
+    unpacks the archive that FCC downloaded into -WorkDir (source.zip) before
+    it stopped, pins its dependencies to the archive's uv.lock, checks that the new version installs and imports its
     server (update_startup_check.py; the test suite runs in CI, not here),
     installs with `uv tool install --force`, and relaunches the original
     command. The new version keeps the extras installed now (-Extras) and
@@ -17,7 +17,6 @@
 #>
 param(
     [Parameter(Mandatory = $true)][int]$WaitPid,
-    [Parameter(Mandatory = $true)][string]$ArchiveUrl,
     [Parameter(Mandatory = $true)][string]$TargetVersion,
     [Parameter(Mandatory = $true)][string]$WorkDir,
     [Parameter(Mandatory = $true)][string]$ProgressFile,
@@ -199,16 +198,11 @@ try {
     }
     $uv = $uvCommand.Source
 
-    Update-ProgressFile -Stage "downloading" -Message "Downloading $ArchiveUrl"
+    Update-ProgressFile -Stage "checking" -Message "Checking that the new version installs and starts..."
     $zipPath = Join-Path $WorkDir "source.zip"
     $extractRoot = Join-Path $WorkDir "source"
-    if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
     if (Test-Path $extractRoot) { Remove-Item $extractRoot -Recurse -Force }
     New-Item -ItemType Directory -Path $extractRoot | Out-Null
-    try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    } catch { }
-    Invoke-WebRequest -UseBasicParsing -Uri $ArchiveUrl -OutFile $zipPath
     # Not Expand-Archive: FCC started from PowerShell 7 hands down its module
     # path, and the Expand-Archive found there fails in Windows PowerShell.
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -218,7 +212,6 @@ try {
         throw "The update archive did not contain a source directory."
     }
 
-    Update-ProgressFile -Stage "checking" -Message "Checking that the new version installs and starts..."
     # uv installs a tool with only the extras that its command names.
     $package = if ($Extras) { "free-claude-code[$Extras]" } else { "free-claude-code" }
     $spec = "$package@$($srcDir.FullName.Replace('\', '/'))"
